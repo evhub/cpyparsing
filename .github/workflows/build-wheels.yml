@@ -9,7 +9,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        # (ubuntu-24.04-arm builds Linux ARM wheels natively, which is much faster than emulating ARM)
+        # (ubuntu-24.04-arm builds Linux ARM wheels natively, which is much faster than emulating ARM;
+        #  building ARM wheels is based on hendrikmuhs's work in #13)
         os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
 
     steps:
