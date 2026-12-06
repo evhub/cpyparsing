@@ -6,4 +6,6 @@ Just [`pip install cpyparsing`](https://pypi.org/project/cPyparsing) then `impor
 
 `cPyparsing` is currently only up-to-date with `pyparsing==2.4.7`—`cPyparsing` has no current plans to support any `pyparsing>=3` features. `cPyparsing` supports Python `2.6+` on Python 2 and Python `3.3+` on Python 3.
 
+`cPyparsing` supports [free-threaded Python](https://docs.python.org/3/howto/free-threading-python.html) without re-enabling the GIL (when built with Cython 3.1 or later, as `cPyparsing`'s wheels are). Note, though, that, as with `pyparsing`, only one thread can parse at a time (e.g. since the packrat cache is global), so make sure to use a lock if multiple threads parse.
+
 Additionally, `cPyparsing` supports an incremental mode that can be enabled with `ParserElement.enableIncremental()`. In incremental mode, if the same grammar is used to first parse some string, then later parse another string that shares a common prefix or suffix, incremental mode will produce substantial performance improvements. Note that incremental mode does not fully preserve parse exception error messages.

@@ -50,7 +50,7 @@ pyparsing_version = "2.4.7"
 
 # any incompatibility with prior Coconut versions must lead
 #  to a major or minor version increment
-development_version = "2.4.4"
+development_version = "2.4.5"
 
 wrap_call_line = "                ret = func(*args[limit[0]:])"
 
@@ -70,6 +70,13 @@ base_compiler_directives = {
     "infer_types": True,
     "embedsignature": True,
     "c_api_binop_methods": True,
+}
+
+# (Cython 3.1+ only) declare that cPyparsing can run without the GIL on free-threaded Python,
+#  which otherwise re-enables the GIL when it's imported; note that, as with pyparsing,
+#  only one thread can parse at a time (e.g. since the packrat cache is global)
+freethreading_compiler_directives = {
+    "freethreading_compatible": True,
 }
 
 debug_compiler_directives = {
