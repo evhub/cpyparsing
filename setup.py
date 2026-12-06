@@ -18,6 +18,7 @@ Description: Installer for cPyparsing.
 from __future__ import print_function, absolute_import, unicode_literals, division
 
 import sys
+import re
 import os.path
 import setuptools
 import warnings
@@ -30,6 +31,7 @@ from constants import (
     c_name,
     requirements,
     compiler_directives,
+    freethreading_compiler_directives,
 )
 
 #-----------------------------------------------------------------------------------------------------------------------
@@ -42,6 +44,11 @@ except ImportError:
     warnings.warn("cPyparsing couldn't find Cython; falling back to bundled cPyparsing.c")
     ext_modules = [setuptools.Extension(str(base_name), [str(c_name)])]
 else:
+    from Cython import __version__ as cython_version
+    cython_version_match = re.match(r"(\d+)\.(\d+)", cython_version)
+    if cython_version_match and tuple(int(part) for part in cython_version_match.groups()) >= (3, 1):
+        compiler_directives = compiler_directives.copy()
+        compiler_directives.update(freethreading_compiler_directives)
     ext_modules = cythonize(
         str(file_name),
         force=True,

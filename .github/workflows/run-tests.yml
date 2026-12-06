@@ -29,3 +29,15 @@ jobs:
       - run: make test
       - run: make build
       # (releases are published with wheels for every platform by the Build workflow, when a GitHub release is published or the workflow is run manually on master)
+  free-threaded:
+    runs-on: ubuntu-latest
+    name: Python 3.14t (free-threaded)
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14t'
+      - run: make install
+      # (FreeThreadingTest checks that importing cPyparsing doesn't re-enable the GIL)
+      - run: make test

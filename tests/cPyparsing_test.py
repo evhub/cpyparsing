@@ -4995,6 +4995,18 @@ class MiscellaneousParserTests(ParseTestCase):
             self.assertEqual(len((stmt*(1,))('tests').parseString('test test').tests), 2, "multipled(3) failure with setResultsName")
             self.assertEqual(len((stmt*(2,))('tests').parseString('test test').tests), 2, "multipled(3) failure with setResultsName")
 
+# [CPYPARSING] test that cPyparsing doesn't re-enable the GIL on free-threaded Python
+class FreeThreadingTest(ParseTestCase):
+    def runTest(self):
+        try:
+            import sysconfig
+        except ImportError:  # Python 2.6
+            return
+        if not sysconfig.get_config_var("Py_GIL_DISABLED") or os.environ.get("PYTHON_GIL") == "1":
+            return
+        import cPyparsing
+        self.assertFalse(sys._is_gil_enabled(), "importing %r re-enabled the GIL" % (cPyparsing.__file__,))
+
 def makeTestSuite():
     import inspect
     suite = TestSuite()
