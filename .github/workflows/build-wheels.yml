@@ -1,6 +1,9 @@
 name: Build
 
-# (run this workflow manually on master to publish the current version, like publishing a release does)
+# Publishing: when a push to master has a version (in constants.py) with no tag yet, this workflow uploads the
+#  wheels and sdist to PyPI and then creates the GitHub release and its tag, so releasing is just bumping
+#  development_version on master. Publishing a release from GitHub's web UI, or running this workflow manually
+#  on master, also publishes the current version. Files already on PyPI are skipped, so re-running is safe.
 on: [push, pull_request, release, workflow_dispatch]
 
 jobs:
@@ -53,13 +56,45 @@ jobs:
         name: artifact
         path: ./dist/*.tar.gz
 
-  upload_all:
-    needs: [build_wheels, make_sdist]
+  check_version:
     runs-on: ubuntu-latest
+    if: (github.event_name == 'release' && github.event.action == 'published') || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master')
+    outputs:
+      publish: ${{ steps.version.outputs.publish }}
+      tag: ${{ steps.version.outputs.tag }}
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+
+    - name: Decide whether to publish
+      id: version
+      run: |
+        version=$(python -c "import constants; print(constants.version)")
+        echo "tag=v$version" >> "$GITHUB_OUTPUT"
+        if [ "$GITHUB_EVENT_NAME" = "release" ]; then
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "release $GITHUB_REF_NAME doesn't match the version in constants.py ($version)"; exit 1; }
+        elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
+          # the commit an existing tag points to (the peeled ^{} line for annotated tags)
+          tagged=$(git ls-remote --tags origin "refs/tags/v$version" "refs/tags/v$version^{}" | sort -k2 | tail -n 1 | cut -f1)
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "v$version was already released from another commit; bump development_version in constants.py to publish"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        fi
+        echo "publish=true" >> "$GITHUB_OUTPUT"
+
+  upload_all:
+    needs: [build_wheels, make_sdist, check_version]
+    runs-on: ubuntu-latest
+    if: needs.check_version.outputs.publish == 'true'
+    permissions:
+      contents: write
     environment:
       name: pypi
       url: https://pypi.org/p/cpyparsing
-    if: (github.event_name == 'release' && github.event.action == 'published') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')
 
     steps:
     - uses: actions/download-artifact@v4
@@ -72,4 +107,16 @@ jobs:
       with:
         user: __token__
         password: ${{ secrets.PYPI_API_TOKEN }}
-      continue-on-error: true
+        skip-existing: true
+
+    - name: Create the GitHub release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ needs.check_version.outputs.tag }}
+      run: |
+        # (the release already exists when it was published from GitHub's web UI)
+        if ! gh release view "$TAG" >/dev/null 2>&1; then
+          # creates the tag at this commit
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "cPyparsing $TAG" --generate-notes
+        fi
