@@ -5019,6 +5019,47 @@ class PackratCachedFailureTest(ParseTestCase):
             print_(failures[0])
             self.assertEqual(failures[0], failures[1], "cached failure raised differently")
 
+# [CPYPARSING] test that incremental mode only reuses results from other strings that still apply
+class IncrementalReuseTest(ParseTestCase):
+    def runTest(self):
+        from pyparsing import Literal, Optional, Keyword, Word, StringEnd, nestedExpr, originalTextFor, nums, ParseException, ParserElement
+
+        call_stmt = Keyword("return").suppress() + Keyword("f") + originalTextFor(nestedExpr("(", ")", ignoreExpr=None)) + StringEnd()
+        maybe_pair = Literal("a") + Optional(Literal("b"))
+        sum_expr = Word("z") + Word(nums) + Literal("+") + Word(nums)
+
+        was_packrat = ParserElement._packratEnabled
+        old_cache_size = getattr(ParserElement.packrat_cache, "size", None)
+        try:
+            for cache_successes, hybrid_mode in [(False, False), (True, False), (True, True)]:
+                ParserElement._incrementalEnabled = False
+                ParserElement.enableIncremental(cache_successes=cache_successes, hybrid_mode=hybrid_mode)
+                mode = "cache_successes=%r, hybrid_mode=%r" % (cache_successes, hybrid_mode)
+
+                # a string that's a prefix of a string parsed before it
+                self.assertRaises(ParseException, call_stmt.parseString, "return f(n - 1) if n else n")
+                self.assertEqual(call_stmt.parseString("return f(n - 1)").asList(), ["f", "(n - 1)"], mode)
+                self.assertEqual(maybe_pair.parseString("ab").asList(), ["a", "b"], mode)
+                self.assertEqual(maybe_pair.parseString("a").asList(), ["a"], mode)
+
+                # a failure in a string that's a suffix of a string parsed before it
+                for instring in ("zzz 1 +", "z 1 +"):
+                    try:
+                        sum_expr.parseString(instring)
+                    except ParseException as err:
+                        self.assertEqual(err.loc, len(instring), mode)
+                    else:
+                        self.fail("%r parsed %r" % (sum_expr, instring))
+        finally:
+            ParserElement._incrementalEnabled = False
+            ParserElement._incrementalWithResets = False
+            ParserElement._packratEnabled = False
+            if was_packrat:
+                ParserElement.enablePackrat(old_cache_size)
+            else:
+                ParserElement._parse = ParserElement._parseNoCache
+            ParserElement.resetCache()
+
 # [CPYPARSING] test that cPyparsing doesn't re-enable the GIL on free-threaded Python
 class FreeThreadingTest(ParseTestCase):
     def runTest(self):

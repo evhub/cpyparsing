@@ -38,8 +38,8 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #-----------------------------------------------------------------------------------------------------------------------
 
 # [CPYPARSING] automatically updated by constants.py prior to compilation
-__version__ = "2.4.7.2.4.7"
-__versionTime__ = "12 Dec 2026 14:27 UTC"
+__version__ = "2.4.7.2.4.8"
+__versionTime__ = "12 Dec 2026 17:28 UTC"
 _FILE_NAME = "cPyparsing.pyx"
 _WRAP_CALL_LINE_NUM = 1688
 
@@ -2603,7 +2603,7 @@ class ParserElement(object):
         """Version of ParserElement._parseCache that can reuse caches from common prefix/suffix parses.
         Note that unlike _parseCache, _parseIncremental is not thread-safe."""
         # [CPYPARSING] use C-level ints for location arithmetic
-        cdef Py_ssize_t c_loc, instring_len, prefix_len, suffix_len
+        cdef Py_ssize_t c_loc, instring_len, prefix_len, suffix_len, hit_shift
         # determine the prefixes and suffixes to check for caches
         prefixes_and_suffixes = _ParserElement_cls._instring_prefixes_and_suffixes.get(instring)
         if prefixes_and_suffixes is None:  # this should only happen once per instring
@@ -2634,11 +2634,13 @@ class ParserElement(object):
 
         # try to find a hit
         hit = None
+        hit_shift = 0  # [CPYPARSING] how far locations in the cache item we hit are from locations in instring
         c_loc = loc
         instring_len = len(instring)
         packrat_context = _ParserElement_cls.packrat_context
         for other_instring, prefix_len, suffix_len in prefixes_and_suffixes:
-            is_instring = prefix_len == instring_len
+            # [CPYPARSING] check the length too, since instring could just be a prefix of other_instring
+            is_instring = prefix_len == instring_len and len(other_instring) == instring_len
 
             # look for prefix hit
             if (
@@ -2682,6 +2684,8 @@ class ParserElement(object):
                     # the conditions above ensure that if we've gotten here,
                     #  we can always use this result
                     hit = cache_item
+                    # [CPYPARSING] (but its locations are locations in other_instring)
+                    hit_shift = instring_len - len(other_instring)
                     break
 
         # handle the hit if we got one
@@ -2697,10 +2701,10 @@ class ParserElement(object):
             elif not _ParserElement_cls._incremental_hybrid_mode or isinstance(hit, int):   # failure; hit is exception loc
                 # unlike _parseCache, we don't cache the full exception,
                 #  so we need to rebuild it here, which can make exceptions a bit wonky
-                raise _new_ParseException(instring, hit, self.errmsg, self)
+                raise _new_ParseException(instring, hit + hit_shift, self.errmsg, self)
             else:  # hybrid success; hit is (new_loc, ret_toks)
                 new_loc, ret_toks = hit
-                return new_loc, ret_toks.copy()
+                return new_loc + hit_shift, ret_toks.copy()
 
         lookup = None
         if hit is not True:
