@@ -6,3 +6,7 @@ global-include *.c
 global-include *.html
 global-include *.pyi
 graft tests
+# (setup_requires downloads Cython into .eggs, which global-include would otherwise put in the sdist)
+prune .eggs
+prune build
+prune dist

@@ -46,7 +46,7 @@ Version = `pyparsing_version.development_version`. Both are defined in `constant
 
 ### Releasing
 
-Bump `development_version` in `constants.py` and merge to master. The Build workflow (`.github/workflows/build-wheels.yml`) then uploads the wheels and sdist to PyPI and creates the `v<version>` GitHub release and tag. Pushes to master whose version is already tagged publish nothing. Running the workflow manually on master or publishing a release from GitHub's web UI also publishes the current version; files already on PyPI are skipped.
+Bump `development_version` in `constants.py`, run `python constants.py` so that `__version__` in `cPyparsing.pyx` matches (`setup.py` refuses to build otherwise, since Coconut checks `cPyparsing.__version__`), and merge to master. The Build workflow (`.github/workflows/build-wheels.yml`) then uploads the wheels and sdist to PyPI and creates the `v<version>` GitHub release and tag. Pushes to master whose version is already tagged publish nothing. Running the workflow manually on master or publishing a release from GitHub's web UI also publishes the current version; files already on PyPI are skipped.
 
 ### cPyparsing-specific features (not in upstream pyparsing)
 
