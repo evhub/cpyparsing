@@ -44,6 +44,10 @@ The entire library is a single Cython file: **`cPyparsing.pyx`** (~8200 lines). 
 
 Version = `pyparsing_version.development_version`. Both are defined in `constants.py`. Incompatibilities with prior Coconut versions require a major or minor bump to `development_version`.
 
+### Releasing
+
+Bump `development_version` in `constants.py` and merge to master. The Build workflow (`.github/workflows/build-wheels.yml`) then uploads the wheels and sdist to PyPI and creates the `v<version>` GitHub release and tag. Pushes to master whose version is already tagged publish nothing. Running the workflow manually on master or publishing a release from GitHub's web UI also publishes the current version; files already on PyPI are skipped.
+
 ### cPyparsing-specific features (not in upstream pyparsing)
 
 - **Incremental parsing** (`ParserElement.enableIncremental()`) — Reuses caches across parses of strings with common prefixes/suffixes. Does not fully preserve parse exception error messages.

@@ -44,8 +44,8 @@ def get_bool_env_var(env_var, default=None):
 # BASE CONSTANTS:
 #-----------------------------------------------------------------------------------------------------------------------
 
-# when releasing a new version, create a release on github
-#  and make upload-current on all platforms
+# to release a new version, bump development_version on master: the Build workflow
+#  (.github/workflows/build-wheels.yml) then publishes it to PyPI and creates the GitHub release
 pyparsing_version = "2.4.7"
 
 # any incompatibility with prior Coconut versions must lead
