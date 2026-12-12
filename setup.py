@@ -32,7 +32,16 @@ from constants import (
     requirements,
     compiler_directives,
     freethreading_compiler_directives,
+    stale_constants,
 )
+
+# (e.g. so that cPyparsing.__version__ can't disagree with the version on PyPI, which Coconut checks)
+stale = stale_constants()
+if stale:
+    raise SystemExit(
+        "cPyparsing: these lines in " + file_name + " are out of date: " + ", ".join(stale)
+        + "; run 'python constants.py' to update them"
+    )
 
 #-----------------------------------------------------------------------------------------------------------------------
 # SETUP:

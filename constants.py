@@ -19,7 +19,7 @@ from __future__ import print_function, absolute_import, unicode_literals, divisi
 
 import os.path
 from io import open
-from datetime import datetime
+import time
 from warnings import warn
 
 # -----------------------------------------------------------------------------------------------------------------------
@@ -44,13 +44,14 @@ def get_bool_env_var(env_var, default=None):
 # BASE CONSTANTS:
 #-----------------------------------------------------------------------------------------------------------------------
 
-# to release a new version, bump development_version on master: the Build workflow
-#  (.github/workflows/build-wheels.yml) then publishes it to PyPI and creates the GitHub release
+# to release a new version, bump development_version, run "python constants.py" to update cPyparsing.pyx
+#  (setup.py refuses to build when cPyparsing.pyx's __version__ doesn't match), and merge to master: the Build
+#  workflow (.github/workflows/build-wheels.yml) then publishes it to PyPI and creates the GitHub release
 pyparsing_version = "2.4.7"
 
 # any incompatibility with prior Coconut versions must lead
 #  to a major or minor version increment
-development_version = "2.4.5"
+development_version = "2.4.6"
 
 wrap_call_line = "                ret = func(*args[limit[0]:])"
 
@@ -98,47 +99,62 @@ version = pyparsing_version + "." + development_version
 base_name = os.path.splitext(file_name)[0]
 c_name = base_name + ".c"
 
-version_time = datetime.utcnow().strftime("%d %b %Y %X")[:-3] + " UTC"
+version_time = time.strftime("%d %b %Y %H:%M", time.gmtime()) + " UTC"
 
 #-----------------------------------------------------------------------------------------------------------------------
 # UPDATE FILE:
 #-----------------------------------------------------------------------------------------------------------------------
 
+def updated_lines(lines):
+    """Return the lines of the main Cython file with its constants updated, other than __versionTime__."""
+    wrap_call_line_num = None
+    for i, line in enumerate(lines):
+        if line.startswith(wrap_call_line):
+            wrap_call_line_num = i + 1
+    if wrap_call_line_num is None:
+        raise IOError("failed to find " + repr(wrap_call_line) + " in " + file_name)
+
+    new_lines = []
+    seen_version = False
+    for line in lines:
+        if line.startswith("__version__ ="):
+            line = '__version__ = "' + version + '"\n'
+            if seen_version:
+                raise IOError("repeated __version__ in " + file_name)
+            seen_version = True
+        elif line.startswith("_FILE_NAME ="):
+            line = '_FILE_NAME = "' + file_name + '"\n'
+        elif line.startswith("_WRAP_CALL_LINE_NUM ="):
+            line = "_WRAP_CALL_LINE_NUM = " + repr(wrap_call_line_num) + "\n"
+        new_lines.append(line)
+    if not seen_version:
+        raise IOError("failed to find __version__ in " + file_name)
+    return new_lines
+
+
+def read_lines():
+    """Read the lines of the main Cython file."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), file_name), "r", encoding="utf-8") as f:
+        return f.readlines()
+
+
+def stale_constants():
+    """Return the lines in the main Cython file whose constants need updating by running constants.py."""
+    lines = read_lines()
+    return [line.strip() for line, new_line in zip(lines, updated_lines(lines)) if line != new_line]
+
+
 def update_file():
     """Update constants in main Cython file."""
 
     print("Updating " + file_name + " constants...")
-    with open(file_name, "r+", encoding="utf-8") as f:
+    new_lines = []
+    for line in updated_lines(read_lines()):
+        if line.startswith("__versionTime__ ="):
+            line = '__versionTime__ = "' + version_time + '"\n'
+        new_lines.append(line)
 
-        wrap_call_line_num = None
-        for i, line in enumerate(f):
-            if line.startswith(wrap_call_line):
-                wrap_call_line_num = i + 1
-        if wrap_call_line_num is None:
-            raise IOError("failed to find " + repr(wrap_call_line) + " in " + file_name)
-
-        f.seek(0)
-
-        new_lines = []
-        seen_version = False
-        for line in f:
-            if line.startswith("__version__ ="):
-                line = '__version__ = "' + version + '"\n'
-                if seen_version:
-                    f.truncate()
-                    raise IOError("repeated __version__ in " + file_name)
-                seen_version = True
-            elif line.startswith("__versionTime__ ="):
-                line = '__versionTime__ = "' + version_time + '"\n'
-            elif line.startswith("_FILE_NAME ="):
-                line = '_FILE_NAME = "' + file_name + '"\n'
-            elif line.startswith("_WRAP_CALL_LINE_NUM ="):
-                line = "_WRAP_CALL_LINE_NUM = " + repr(wrap_call_line_num) + "\n"
-            new_lines.append(line)
-
-    with open(file_name, "w", encoding="utf-8") as f:
-        f.seek(0)
-        f.truncate()
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), file_name), "w", encoding="utf-8") as f:
         f.write("".join(new_lines))
 
     print("Constants in " + file_name + " updated.")
