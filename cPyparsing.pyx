@@ -38,10 +38,10 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #-----------------------------------------------------------------------------------------------------------------------
 
 # [CPYPARSING] automatically updated by constants.py prior to compilation
-__version__ = "2.4.7.2.4.6"
-__versionTime__ = "12 Dec 2026 03:48 UTC"
+__version__ = "2.4.7.2.4.7"
+__versionTime__ = "12 Dec 2026 14:27 UTC"
 _FILE_NAME = "cPyparsing.pyx"
-_WRAP_CALL_LINE_NUM = 1654
+_WRAP_CALL_LINE_NUM = 1688
 
 # [CPYPARSING] author
 __author__ = "Evan Hubinger <evanjhub@gmail.com>"
@@ -602,11 +602,45 @@ cdef object _get_handled_exception():
     Py_XDECREF(exc_ptr)
     return exc
 
+cdef _cache_parse_exception(cache, lookup, exc):
+    """Cache the ParseBaseException exc as the result of lookup.
+
+    A plain ParseException about the string being parsed (almost every failure) is cached as just its
+    msg if it's at the location being parsed, or else its (loc, msg), which is all a cache hit needs to
+    make it again (see ParserElement._parseCache), since a whole copy of it takes several times the memory
+    (which adds up for long statements, where most of the cache is failures). Anything else is cached as
+    a copy of it without its traceback."""
+    cdef PyObject* exc_loc
+    cdef PyObject* exc_msg
+    cdef PyObject* exc_pstr
+    if type(exc) is _ParseException_cls:
+        if _pbe_fast_slots:
+            exc_loc = _cPyparsing_slot_get(exc, _pbe_loc_off)
+            exc_msg = _cPyparsing_slot_get(exc, _pbe_msg_off)
+            exc_pstr = _cPyparsing_slot_get(exc, _pbe_pstr_off)
+            if (
+                exc_loc is not NULL and exc_msg is not NULL and exc_pstr is not NULL
+                and <object>exc_pstr is lookup[1]
+                and type(<object>exc_msg) is str
+            ):
+                if <object>exc_loc == lookup[2]:
+                    _cache_set(cache, lookup, <object>exc_msg)
+                else:
+                    _cache_set(cache, lookup, (<object>exc_loc, <object>exc_msg))
+                return
+        elif exc.pstr is lookup[1] and type(exc.msg) is str:
+            if exc.loc == lookup[2]:
+                _cache_set(cache, lookup, exc.msg)
+            else:
+                _cache_set(cache, lookup, (exc.loc, exc.msg))
+            return
+    _cache_set(cache, lookup, _copy_parse_exception(exc))
+
 cdef _cache_handled_parse_exception(cache, lookup):
-    """Cache a copy of the exception currently being handled if it's a ParseBaseException."""
+    """Cache the exception currently being handled if it's a ParseBaseException."""
     exc = _get_handled_exception()
     if isinstance(exc, _ParseBaseException_cls):
-        _cache_set(cache, lookup, _copy_parse_exception(exc))
+        _cache_parse_exception(cache, lookup, exc)
 
 cdef _incremental_cache_failure(err, hit, instring, cache, lookup, outer_parent_usefullness_obj):
     """Handle a ParseBaseException err in ParserElement._parseIncremental."""
@@ -2524,19 +2558,30 @@ class ParserElement(object):
                 value = loc, retTokens
                 got_value = True
             except _py2_ParseBaseException_cls as pe:  # only ever matches on Python 2
-                # [CPYPARSING] cache a copy of the exception, without the traceback
-                _cache_set(cache, lookup, _copy_parse_exception(pe))
+                # [CPYPARSING] cache the exception compactly, without its traceback
+                _cache_parse_exception(cache, lookup, pe)
                 raise
             finally:
                 if not got_value and _handled_exceptions_in_finally:
-                    # [CPYPARSING] cache a copy of the exception, without the traceback
+                    # [CPYPARSING] cache the exception compactly, without its traceback
                     _cache_handled_parse_exception(cache, lookup)
             _cache_set(cache, lookup, (value[0], value[1].copy()))
             return value
         else:
             _ParserElement_cls.packrat_cache_stats[0] += 1  # HIT
-            if type(value) is not tuple and isinstance(value, Exception):
-                raise value
+            # [CPYPARSING] a str or a (loc, msg) tuple is a failure (see _cache_parse_exception)
+            if type(value) is str:
+                raise _new_ParseException(instring, loc, value, None)
+            if type(value) is tuple:
+                ret_or_msg = value[1]
+                if type(ret_or_msg) is str:
+                    raise _new_ParseException(instring, value[0], ret_or_msg, None)
+                return value[0], ret_or_msg.copy()
+            if isinstance(value, Exception):
+                # [CPYPARSING] raise a copy, since raising the cached exception would give it a traceback,
+                #  which would keep every frame it went through alive for as long as it's cached
+                #  (and would be a race between threads raising it at once)
+                raise _copy_parse_exception(value)
             return value[0], value[1].copy()
 
     # [CPYPARSING] add _update_furthest_loc_for_regex

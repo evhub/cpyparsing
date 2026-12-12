@@ -4995,6 +4995,30 @@ class MiscellaneousParserTests(ParseTestCase):
             self.assertEqual(len((stmt*(1,))('tests').parseString('test test').tests), 2, "multipled(3) failure with setResultsName")
             self.assertEqual(len((stmt*(2,))('tests').parseString('test test').tests), 2, "multipled(3) failure with setResultsName")
 
+# [CPYPARSING] test that failures cached by packrat parsing are raised again the same way
+class PackratCachedFailureTest(ParseTestCase):
+    def runTest(self):
+        from pyparsing import Literal, Word, nums, ParseException, ParserElement
+
+        num = Word(nums)
+        pair = num + Literal(";")
+        # pair fails past where it starts (at the ';'), and num and Literal(";") fail where they start
+        for expr, instring, loc in [(pair, "12y", 0), (num, "x", 0), (pair, "12y", 2), (pair, "1;2", 1)]:
+            ParserElement.resetCache()
+            failures = []
+            for i in range(2):  # (the second time, packrat parsing gets the failure from the cache)
+                hits, misses = ParserElement.packrat_cache_stats[:2]
+                try:
+                    expr._parse(instring, loc)
+                except ParseException as err:
+                    failures.append((err.loc, err.msg, err.pstr, str(err)))
+                else:
+                    self.fail("%r parsed %r at %d" % (expr, instring, loc))
+            if ParserElement._packratEnabled:
+                self.assertEqual(ParserElement.packrat_cache_stats[:2], [hits + 1, misses], "failure not cached")
+            print_(failures[0])
+            self.assertEqual(failures[0], failures[1], "cached failure raised differently")
+
 # [CPYPARSING] test that cPyparsing doesn't re-enable the GIL on free-threaded Python
 class FreeThreadingTest(ParseTestCase):
     def runTest(self):
