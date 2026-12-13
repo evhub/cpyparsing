@@ -1,9 +1,10 @@
 name: Build
 
 # Publishing: when a push to master has a version (in constants.py) with no tag yet, this workflow uploads the
-#  wheels and sdist to PyPI and then creates the GitHub release and its tag, so releasing is just bumping
-#  development_version on master. Publishing a release from GitHub's web UI, or running this workflow manually
-#  on master, also publishes the current version. Files already on PyPI are skipped, so re-running is safe.
+#  wheels (including the WebAssembly ones) and sdist to PyPI and then creates the GitHub release and its tag,
+#  so releasing is just bumping development_version on master. Publishing a release from GitHub's web UI, or
+#  running this workflow manually on master, also publishes the current version. Files already on PyPI are
+#  skipped, so re-running is safe.
 on: [push, pull_request, release, workflow_dispatch]
 
 jobs:
@@ -34,6 +35,51 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: cibw-wheels-${{ matrix.os }}-${{ strategy.job-index }}
+          path: ./dist/*.whl
+
+  build_pyodide_wheels:
+    # WebAssembly wheels for Pyodide (Python in the browser, e.g. Coconut's online interpreter), which
+    #  micropip installs from PyPI
+    name: Build WebAssembly (Pyodide) wheels
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Used to host cibuildwheel
+      - uses: actions/setup-python@v5
+
+      - name: Install cibuildwheel
+        run: python -m pip install cibuildwheel==4.3.5
+
+      # (cibuildwheel downloads the Pyodide cross-build environment and Emscripten for each Python version,
+      #  then runs the test command with Pyodide's Python on node, in a virtual environment that only has
+      #  the wheel installed)
+      - name: Build wheels and test them in Pyodide
+        run: python -m cibuildwheel --platform pyodide --output-dir dist
+        env:
+          # as in "make test", after checking that the tests really are running the WebAssembly build
+          CIBW_TEST_COMMAND: >-
+            python -c "import sys, cPyparsing; print(sys.version, sys.platform, cPyparsing.__file__); assert sys.platform == 'emscripten', sys.platform"
+            && python {project}/tests/cPyparsing_test.py
+          CIBW_TEST_ENVIRONMENT: COCONUT_PURE_PYTHON=TRUE
+
+      # PyPI only accepts PEP 783's pyemscripten_<year>_<patch>_wasm32 platform tag, not the pyodide_* and
+      #  emscripten_* tags that older versions of pyodide-build used; a wheel that PyPI rejects would make
+      #  upload_all fail after it had already uploaded other files
+      - name: Check that PyPI accepts the wheels' platform tags
+        run: |
+          ls -l dist
+          for wheel in dist/*.whl; do
+            if ! echo "$wheel" | grep -Eq -- '-pyemscripten_[0-9]+_[0-9]+_wasm32\.whl$'; then
+              echo "::error::$wheel doesn't have a platform tag that PyPI accepts"
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cibw-wheels-pyodide
           path: ./dist/*.whl
 
   make_sdist:
@@ -87,7 +133,7 @@ jobs:
         echo "publish=true" >> "$GITHUB_OUTPUT"
 
   upload_all:
-    needs: [build_wheels, make_sdist, check_version]
+    needs: [build_wheels, build_pyodide_wheels, make_sdist, check_version]
     runs-on: ubuntu-latest
     if: needs.check_version.outputs.publish == 'true'
     permissions:
