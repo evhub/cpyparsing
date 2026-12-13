@@ -38,8 +38,8 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #-----------------------------------------------------------------------------------------------------------------------
 
 # [CPYPARSING] automatically updated by constants.py prior to compilation
-__version__ = "2.4.7.2.4.8"
-__versionTime__ = "12 Dec 2026 17:28 UTC"
+__version__ = "2.4.7.2.4.9"
+__versionTime__ = "13 Dec 2026 21:12 UTC"
 _FILE_NAME = "cPyparsing.pyx"
 _WRAP_CALL_LINE_NUM = 1688
 
