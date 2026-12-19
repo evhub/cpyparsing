@@ -38,10 +38,10 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #-----------------------------------------------------------------------------------------------------------------------
 
 # [CPYPARSING] automatically updated by constants.py prior to compilation
-__version__ = "2.4.7.2.4.9"
-__versionTime__ = "13 Dec 2026 21:12 UTC"
+__version__ = "2.4.7.2.5.0"
+__versionTime__ = "19 Dec 2026 13:59 UTC"
 _FILE_NAME = "cPyparsing.pyx"
-_WRAP_CALL_LINE_NUM = 1688
+_WRAP_CALL_LINE_NUM = 1722
 
 # [CPYPARSING] author
 __author__ = "Evan Hubinger <evanjhub@gmail.com>"
@@ -642,15 +642,49 @@ cdef _cache_handled_parse_exception(cache, lookup):
     if isinstance(exc, _ParseBaseException_cls):
         _cache_parse_exception(cache, lookup, exc)
 
-cdef _incremental_cache_failure(err, hit, instring, cache, lookup, outer_parent_usefullness_obj):
+# [CPYPARSING] the highest loc that the current call to ParserElement._parseIncremental, any parse it's done, and any
+#  parse whose result it's reused, started at in the string being parsed (which incremental mode caches as an offset
+#  from the call's loc, so that reusing a result can count all the parses that made it), the string it's in (to tell
+#  a parse of the same string apart from a parse of another string inside of a parse action), and the highest loc
+#  that the calls parsing that string that have ended since the outermost one that's going on started got to (see
+#  getIncrementalHighestLoc)
+cdef Py_ssize_t _incremental_highest_loc = 0
+cdef object _incremental_highest_instring = None
+cdef Py_ssize_t _incremental_running_highest_loc = 0
+
+cdef _incremental_cache_failure(err, instring, cache, lookup, outer_parent_usefullness_obj, Py_ssize_t highest_loc_offset):
     """Handle a ParseBaseException err in ParserElement._parseIncremental."""
     # if we're caching a failure for the outer parse, then any inner cache items probably won't be needed
     _ParserElement_cls._incremental_parent_usefullness_obj[0] = False
-    if hit is not True:
+    if lookup is not None:
         # update furthest_loc
         _ParserElement_cls._furthest_locs[instring] = max(_ParserElement_cls._furthest_locs[instring], err.loc)
-        # on failure, cache (exception loc, furthest loc, usefullness_obj)
-        _cache_set(cache, lookup, (err.loc, _ParserElement_cls._furthest_locs[instring], outer_parent_usefullness_obj))
+        # on failure, cache (exception loc, furthest loc, highest loc offset, usefullness_obj)
+        #  [CPYPARSING] where the exception loc of a fatal failure (a ParseFatalException, such as the
+        #  ParseSyntaxException after an ErrorStop) is cached as ~loc (which is negative), so that reusing it raises
+        #  an exception that stops parsing too, rather than one that lets parsing go on to try something else
+        _cache_set(cache, lookup, (~err.loc if isinstance(err, _ParseFatalException_cls) else err.loc, _ParserElement_cls._furthest_locs[instring], highest_loc_offset, outer_parent_usefullness_obj))
+
+cdef _end_incremental_highest_loc(instring, outer_highest_instring, Py_ssize_t outer_highest_loc, Py_ssize_t outer_running_highest_loc):
+    """Go back to tracking the highest loc parsed at in the parse that called the one that's ending (see
+    _incremental_highest_loc), which got as high as this one did if it's parsing the same string, or else record how
+    high parsing instring got, since the outermost call parsing it is ending."""
+    global _incremental_highest_loc, _incremental_highest_instring, _incremental_running_highest_loc
+    cdef Py_ssize_t running_highest_loc
+    if _incremental_highest_loc > _incremental_running_highest_loc:
+        _incremental_running_highest_loc = _incremental_highest_loc
+    if outer_highest_instring is instring:
+        if outer_highest_loc > _incremental_highest_loc:
+            _incremental_highest_loc = outer_highest_loc
+    else:
+        running_highest_loc = _incremental_running_highest_loc
+        _incremental_highest_instring = outer_highest_instring
+        _incremental_highest_loc = outer_highest_loc
+        _incremental_running_highest_loc = outer_running_highest_loc
+        highest_locs = _ParserElement_cls._incremental_highest_locs
+        recorded_highest_loc = highest_locs.get(instring)
+        if recorded_highest_loc is None or running_highest_loc > recorded_highest_loc:
+            highest_locs[instring] = running_highest_loc
 
 cdef extern from *:
     """
@@ -2603,7 +2637,12 @@ class ParserElement(object):
         """Version of ParserElement._parseCache that can reuse caches from common prefix/suffix parses.
         Note that unlike _parseCache, _parseIncremental is not thread-safe."""
         # [CPYPARSING] use C-level ints for location arithmetic
-        cdef Py_ssize_t c_loc, instring_len, prefix_len, suffix_len, hit_shift
+        cdef Py_ssize_t c_loc, instring_len, prefix_len, suffix_len, hit_shift, hit_highest_loc_offset
+        # [CPYPARSING] track the highest loc parsed at (see _incremental_highest_loc)
+        global _incremental_highest_loc, _incremental_highest_instring, _incremental_running_highest_loc
+        cdef Py_ssize_t outer_highest_loc = _incremental_highest_loc
+        outer_highest_instring = _incremental_highest_instring
+        cdef Py_ssize_t outer_running_highest_loc = _incremental_running_highest_loc
         # determine the prefixes and suffixes to check for caches
         prefixes_and_suffixes = _ParserElement_cls._instring_prefixes_and_suffixes.get(instring)
         if prefixes_and_suffixes is None:  # this should only happen once per instring
@@ -2635,6 +2674,8 @@ class ParserElement(object):
         # try to find a hit
         hit = None
         hit_shift = 0  # [CPYPARSING] how far locations in the cache item we hit are from locations in instring
+        hit_highest_loc_offset = 0
+        hit_furthest_loc = None
         c_loc = loc
         instring_len = len(instring)
         packrat_context = _ParserElement_cls.packrat_context
@@ -2653,7 +2694,7 @@ class ParserElement(object):
                 # [CPYPARSING] direct cache.cache.get instead of cache.get
                 cache_result = cache_dict.get(prefix_lookup, not_in_cache)
                 if cache_result is not not_in_cache:
-                    cache_item, cache_furthest_loc, cache_usefullness_obj = cache_result
+                    cache_item, cache_furthest_loc, cache_highest_loc_offset, cache_usefullness_obj = cache_result
                     if (
                         # if other_instring is instring
                         is_instring
@@ -2664,6 +2705,8 @@ class ParserElement(object):
                         # we just used this cache item, so it's definitely useful
                         cache_usefullness_obj[0] = True
                         hit = cache_item
+                        hit_highest_loc_offset = cache_highest_loc_offset
+                        hit_furthest_loc = cache_furthest_loc
                         break
 
             # otherwise look for suffix hit
@@ -2678,15 +2721,23 @@ class ParserElement(object):
                 # [CPYPARSING] direct cache.cache.get instead of cache.get
                 cache_result = cache_dict.get(suffix_lookup, not_in_cache)
                 if cache_result is not not_in_cache:
-                    cache_item, cache_furthest_loc, cache_usefullness_obj = cache_result
+                    cache_item, cache_furthest_loc, cache_highest_loc_offset, cache_usefullness_obj = cache_result
                     # we just used this cache item, so it's definitely useful
                     cache_usefullness_obj[0] = True
                     # the conditions above ensure that if we've gotten here,
                     #  we can always use this result
                     hit = cache_item
+                    hit_highest_loc_offset = cache_highest_loc_offset
+                    hit_furthest_loc = cache_furthest_loc
                     # [CPYPARSING] (but its locations are locations in other_instring)
                     hit_shift = instring_len - len(other_instring)
                     break
+
+        # [CPYPARSING] start tracking the highest loc parsed at in this parse
+        if outer_highest_instring is not instring:
+            _incremental_running_highest_loc = 0
+        _incremental_highest_instring = instring
+        _incremental_highest_loc = c_loc
 
         # handle the hit if we got one
         if hit is not None:
@@ -2698,19 +2749,36 @@ class ParserElement(object):
                 # #  need to actually run the parse actions since they might be greedy
                 # #  actions that need to actually be called in this parse
                 # return self._parseNoCache(instring, loc, doActions, callPreParse)
-            elif not _ParserElement_cls._incremental_hybrid_mode or isinstance(hit, int):   # failure; hit is exception loc
-                # unlike _parseCache, we don't cache the full exception,
-                #  so we need to rebuild it here, which can make exceptions a bit wonky
-                raise _new_ParseException(instring, hit + hit_shift, self.errmsg, self)
-            else:  # hybrid success; hit is (new_loc, ret_toks)
-                new_loc, ret_toks = hit
-                return new_loc + hit_shift, ret_toks.copy()
+            else:
+                # [CPYPARSING] the parse whose result we're reusing got as high as its cache item says (relative to
+                #  where it started, which is the same relative to c_loc in instring), and we're done parsing here
+                _incremental_highest_loc = c_loc + hit_highest_loc_offset
+                _end_incremental_highest_loc(instring, outer_highest_instring, outer_highest_loc, outer_running_highest_loc)
+                if not _ParserElement_cls._incremental_hybrid_mode or isinstance(hit, int):   # failure; hit is exception loc
+                    # [CPYPARSING] the parse whose failure we're reusing looked as far as its cache item says, which
+                    #  the parses this is inside of depend on too
+                    hit_furthest_loc = hit_furthest_loc + hit_shift
+                    if hit_furthest_loc > _ParserElement_cls._furthest_locs[instring]:
+                        _ParserElement_cls._furthest_locs[instring] = hit_furthest_loc
+                    # [CPYPARSING] (a fatal failure's exception loc is cached as ~loc; see _incremental_cache_failure)
+                    hit_is_fatal = hit < 0
+                    hit_loc = (~hit if hit_is_fatal else hit) + hit_shift
+                    # unlike _parseCache, we don't cache the full exception,
+                    #  so we need to rebuild it here, which can make exceptions a bit wonky
+                    #  [CPYPARSING] (a fatal failure is raised again as a ParseSyntaxException, whatever kind of
+                    #  ParseFatalException it was)
+                    if hit_is_fatal:
+                        raise _ParseSyntaxException_cls(instring, hit_loc, self.errmsg, self)
+                    raise _new_ParseException(instring, hit_loc, self.errmsg, self)
+                else:  # hybrid success; hit is (new_loc, ret_toks)
+                    new_loc, ret_toks = hit
+                    return new_loc + hit_shift, ret_toks.copy()
 
         lookup = None
         if hit is not True:
             # otherwise do miss behavior
             _ParserElement_cls.packrat_cache_stats[1] += 1  # MISS
-            lookup = (self, instring, loc, lookup_bools, _ParserElement_cls.packrat_context)
+            lookup = (self, instring, loc, lookup_bools, packrat_context)
         # by default, assume inner caches are useful, so they don't get cleared inside this parse
         outer_parent_usefullness_obj, _ParserElement_cls._incremental_parent_usefullness_obj = _ParserElement_cls._incremental_parent_usefullness_obj, [True]
         # [CPYPARSING] on Python 3, failures are handled in the finally clause rather than
@@ -2815,7 +2883,7 @@ class ParserElement(object):
         # _parseIncremental only caches the minimum necessary information to limit
         #  the memory footprint of very large caches
         except _py2_ParseBaseException_cls as err:  # only ever matches on Python 2
-            _incremental_cache_failure(err, hit, instring, cache, lookup, outer_parent_usefullness_obj)
+            _incremental_cache_failure(err, instring, cache, lookup, outer_parent_usefullness_obj, _incremental_highest_loc - c_loc)
             raise
         else:
             # but if we're caching a success for the outer parse, then we will need inner cache items to reparse
@@ -2826,20 +2894,21 @@ class ParserElement(object):
                 # when not in hybrid mode, we don't have to cache ret_toks,
                 #  since we just recompute the parse action anyway on a success
                 if _ParserElement_cls._incremental_hybrid_mode:
-                    # on hybrid success, cache ((new_loc, ret_toks), furthest loc, usefullness_obj)
-                    _cache_set(cache, lookup, ((new_loc, ret_toks.copy()), _ParserElement_cls._furthest_locs[instring], outer_parent_usefullness_obj))
+                    # on hybrid success, cache ((new_loc, ret_toks), furthest loc, highest loc offset, usefullness_obj)
+                    _cache_set(cache, lookup, ((new_loc, ret_toks.copy()), _ParserElement_cls._furthest_locs[instring], _incremental_highest_loc - c_loc, outer_parent_usefullness_obj))
                 elif _ParserElement_cls._incremental_cache_successes:
-                    # on non-hybrid success, cache (True, furthest loc, usefullness_obj)
-                    _cache_set(cache, lookup, (True, _ParserElement_cls._furthest_locs[instring], outer_parent_usefullness_obj))
+                    # on non-hybrid success, cache (True, furthest loc, highest loc offset, usefullness_obj)
+                    _cache_set(cache, lookup, (True, _ParserElement_cls._furthest_locs[instring], _incremental_highest_loc - c_loc, outer_parent_usefullness_obj))
             return new_loc, ret_toks
         finally:
             try:
                 if not got_value and _handled_exceptions_in_finally:
                     err = _get_handled_exception()
                     if isinstance(err, _ParseBaseException_cls):
-                        _incremental_cache_failure(err, hit, instring, cache, lookup, outer_parent_usefullness_obj)
+                        _incremental_cache_failure(err, instring, cache, lookup, outer_parent_usefullness_obj, _incremental_highest_loc - c_loc)
             finally:
                 _ParserElement_cls._incremental_parent_usefullness_obj = outer_parent_usefullness_obj
+                _end_incremental_highest_loc(instring, outer_highest_instring, outer_highest_loc, outer_running_highest_loc)
 
     _parse = _parseNoCache
 
@@ -2854,10 +2923,16 @@ class ParserElement(object):
         if ParserElement._incrementalEnabled:
             ParserElement._instring_prefixes_and_suffixes = {}
             ParserElement._furthest_locs = defaultdict(int)
+            ParserElement._incremental_highest_locs = {}
 
     # [CPYPARSING] add enableIncremental
     _incrementalEnabled = False
     _incrementalWithResets = False
+    # [CPYPARSING] incremental mode caches (result, furthest loc, highest loc offset, usefullness obj) for each lookup,
+    #  where the highest loc offset is how far past the lookup's loc the highest loc that the parse, any parse it did,
+    #  and any parse whose result it reused, started at was (see _incremental_highest_loc)
+    # [CPYPARSING] how far the latest parse of each string got in incremental mode (see getIncrementalHighestLoc)
+    _incremental_highest_locs = {}
     @staticmethod
     def enableIncremental(
         cache_size_limit=None,
@@ -2886,6 +2961,28 @@ class ParserElement(object):
         ParserElement._incrementalWithResets = still_reset_cache
         ParserElement._incremental_cache_successes = cache_successes
         ParserElement._incremental_hybrid_mode = hybrid_mode
+
+    # [CPYPARSING] add getIncrementalHighestLoc
+    @staticmethod
+    def getIncrementalHighestLoc(instring):
+        """In incremental mode, get the highest loc that the parses that have ended (so far, if it's still going on) in
+        the latest call to parseString or scanString on instring started at, counting all the parses that made the
+        results it reused (or None if parsing instring in incremental mode hasn't recorded one).
+
+        That's the same as the highest loc in the packrat cache for instring without incremental mode (where every
+        parse that's ended is in the cache), which tells how far parsing got (for reporting where a syntax error is,
+        say), but which the cache doesn't tell in incremental mode, since that doesn't cache the parses that a reused
+        result skipped."""
+        highest_loc = ParserElement._incremental_highest_locs.get(instring)
+        # if a call parsing instring is going on, the calls parsing it that have ended since the outermost one started
+        #  haven't been recorded yet
+        if _incremental_highest_instring is not None and (
+            _incremental_highest_instring is instring
+            or _incremental_highest_instring == instring
+        ):
+            if highest_loc is None or _incremental_running_highest_loc > highest_loc:
+                highest_loc = _incremental_running_highest_loc
+        return highest_loc
 
     @staticmethod
     def getIncrementalInfo():
@@ -2978,6 +3075,9 @@ class ParserElement(object):
             e.streamline()
         if not self.keepTabs:
             instring = instring.expandtabs()
+        # [CPYPARSING] start over recording how far parsing instring gets (see getIncrementalHighestLoc)
+        if ParserElement._incrementalEnabled:
+            ParserElement._incremental_highest_locs.pop(instring, None)
         try:
             loc, tokens = self._parse(instring, 0)
             if parseAll:
@@ -3045,6 +3145,9 @@ class ParserElement(object):
         preparseFn = self.preParse
         parseFn = self._parse
         ParserElement.resetCache()
+        # [CPYPARSING] start over recording how far parsing instring gets (see getIncrementalHighestLoc)
+        if ParserElement._incrementalEnabled:
+            ParserElement._incremental_highest_locs.pop(instring, None)
         matches = 0
         try:
             while loc <= instrlen and matches < maxMatches:
