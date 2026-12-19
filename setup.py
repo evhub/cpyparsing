@@ -20,8 +20,11 @@ from __future__ import print_function, absolute_import, unicode_literals, divisi
 import sys
 import re
 import os.path
+import glob
+import time
 import setuptools
 import warnings
+from setuptools.command.build_ext import build_ext
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from constants import (
@@ -42,6 +45,38 @@ if stale:
         "cPyparsing: these lines in " + file_name + " are out of date: " + ", ".join(stale)
         + "; run 'python constants.py' to update them"
     )
+
+#-----------------------------------------------------------------------------------------------------------------------
+# BUILD:
+#-----------------------------------------------------------------------------------------------------------------------
+
+
+class build_ext_replacing_in_use(build_ext):
+    """build_ext that can replace an extension module that's in use.
+
+    An editable install ("pip install -e .") builds cPyparsing in place, overwriting the one from the
+    previous build; on Windows, that fails if any process has that one loaded (e.g. an editor's
+    language server, which may import it through Coconut), since Windows can't delete a loaded
+    extension module. It can rename one, though, so we move it aside instead (to a name that
+    can't be imported as cPyparsing and that .gitignore and "make clean" cover), and delete the
+    ones we moved aside before once they're no longer in use."""
+
+    def copy_file(self, infile, outfile, *args, **kwargs):
+        if os.path.isfile(outfile):
+            base, ext = os.path.splitext(outfile)
+            for stale in glob.glob(base + ".stale-*" + ext):
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
+            try:
+                os.remove(outfile)
+            except OSError:
+                stale = base + ".stale-" + str(int(time.time() * 1000)) + ext
+                print("cPyparsing: couldn't delete " + outfile + " (is it in use?); moving it to " + stale)
+                os.rename(outfile, stale)
+        return build_ext.copy_file(self, infile, outfile, *args, **kwargs)
+
 
 #-----------------------------------------------------------------------------------------------------------------------
 # SETUP:
@@ -68,6 +103,7 @@ setuptools.setup(
     name=base_name,
     version=version,
     ext_modules=ext_modules,
+    cmdclass={"build_ext": build_ext_replacing_in_use},
     packages=setuptools.find_packages(exclude=[
         "tests",
     ]),
