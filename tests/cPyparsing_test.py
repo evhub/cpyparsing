@@ -5060,6 +5060,104 @@ class IncrementalReuseTest(ParseTestCase):
                 ParserElement._parse = ParserElement._parseNoCache
             ParserElement.resetCache()
 
+# [CPYPARSING] test that ParserElement.getIncrementalHighestLoc gives the highest loc that would be in the packrat cache
+#  without incremental mode, both during and after parsing, even when results (including ones from other strings) are
+#  reused, and that reused fatal failures are still fatal
+class IncrementalHighestLocTest(ParseTestCase):
+    def runTest(self):
+        from pyparsing import (
+            Keyword, Word, Forward, Group, Suppress, ZeroOrMore, Optional, oneOf, delimitedList, StringEnd,
+            alphas, nums, ParseBaseException, ParserElement,
+        )
+
+        def highest_loc(instring):
+            if ParserElement._incrementalEnabled:
+                return ParserElement.getIncrementalHighestLoc(instring)
+            else:
+                return max([lookup[2] for lookup in ParserElement.packrat_cache.cache if lookup[1] == instring] or [0])
+
+        highest_locs_during_parse = []
+        def record_highest_loc(instring, loc, tokens):
+            highest_locs_during_parse.append((loc, highest_loc(instring)))
+
+        ident = Word(alphas)
+        expr = Forward()
+        atom = ident | Word(nums) | Group(Suppress("(") + expr + Suppress(")"))
+        expr <<= atom + ZeroOrMore(oneOf("+ -") + atom)
+        assign = (ident + "=" + expr + ";").addParseAction(record_highest_loc)
+        call = ident + "(" + Optional(delimitedList(expr)) + ")" + ";"
+        func_def = Keyword("def") - ident + "(" + Optional(delimitedList(ident)) + ")" + ":" + expr + ";"
+        program = ZeroOrMore(func_def | assign | call) + StringEnd()
+
+        # each string has a lot in common with the strings before it
+        texts = [
+            "a = 1 + (2 - b); f(a, 3); c = d;",
+            "a = 1 + (2 - b; f(a, 3); c = d;",
+            "a = 1 + (2 - b); f(a, 3; c = d;",
+            "a = 1 + (2 - b); f(a, 3); c = d",
+            "x = 1; a = 1 + (2 - b); f(a, 3; c = d;",
+            "a = 1 + (2 - b; f(a, 3); c = d;",
+            "a = 1 + (2 - b; f(a, 3); c = ",
+            "def g(a): a + 1; a = 1 + (2 - b; f(a, 3); c = d;",
+            "def g(1): a + 1; f(a, 3); c = d;",
+            "def g(1): a + 1; f(a, 3); c = d;",
+            "def g(a): a + 1; f(a, 3); c = d;",
+            "def g(1): a + 1; f(a, 3); c = d;",
+            "y = 2; x = 1; a = 1 + (2 - b); f(a, 3; c = d;",
+            "y = 2; x = 1; a = 1 + (2 - b); f(a, 3); c = d;",
+        ]
+
+        def parse(text):
+            """Get the class and loc of the exception from parsing text (if any), the highest loc after parsing it, and
+            the highest loc when each assignment in it was first parsed."""
+            del highest_locs_during_parse[:]
+            try:
+                program.parseString(text)
+            except ParseBaseException as err:
+                result = (type(err), err.loc)
+            else:
+                result = None
+            first_highest_locs = {}
+            for loc, highest in highest_locs_during_parse:
+                first_highest_locs.setdefault(loc, highest)
+            return result, highest_loc(text), first_highest_locs
+
+        was_packrat = ParserElement._packratEnabled
+        old_cache_size = getattr(ParserElement.packrat_cache, "size", None)
+        try:
+            ParserElement._incrementalEnabled = False
+            ParserElement._packratEnabled = False
+            ParserElement.enablePackrat(None)
+            expected = []
+            for text in texts:
+                ParserElement.resetCache()
+                expected.append(parse(text))
+
+            for cache_successes, hybrid_mode in [(False, False), (True, False), (True, True)]:
+                ParserElement._incrementalEnabled = False
+                ParserElement.enableIncremental(cache_successes=cache_successes, hybrid_mode=hybrid_mode)
+                self.assertEqual(ParserElement.getIncrementalHighestLoc(texts[0]), None)
+                for text, (expected_result, expected_highest_loc, expected_first_highest_locs) in zip(texts, expected):
+                    mode = "cache_successes=%r, hybrid_mode=%r: %r" % (cache_successes, hybrid_mode, text)
+                    result, highest_loc_after, first_highest_locs = parse(text)
+                    self.assertEqual(result, expected_result, mode)
+                    self.assertEqual(highest_loc_after, expected_highest_loc, mode)
+                    if hybrid_mode:
+                        # (hybrid mode reuses successes without running their parse actions)
+                        for loc, highest in first_highest_locs.items():
+                            self.assertEqual(highest, expected_first_highest_locs[loc], mode)
+                    else:
+                        self.assertEqual(first_highest_locs, expected_first_highest_locs, mode)
+        finally:
+            ParserElement._incrementalEnabled = False
+            ParserElement._incrementalWithResets = False
+            ParserElement._packratEnabled = False
+            if was_packrat:
+                ParserElement.enablePackrat(old_cache_size)
+            else:
+                ParserElement._parse = ParserElement._parseNoCache
+            ParserElement.resetCache()
+
 # [CPYPARSING] test that cPyparsing doesn't re-enable the GIL on free-threaded Python
 class FreeThreadingTest(ParseTestCase):
     def runTest(self):
