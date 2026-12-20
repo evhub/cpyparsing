@@ -5060,6 +5060,97 @@ class IncrementalReuseTest(ParseTestCase):
                 ParserElement._parse = ParserElement._parseNoCache
             ParserElement.resetCache()
 
+# [CPYPARSING] test that incremental mode caches the failures it reuses from another string for the string being parsed,
+#  so that parsing a string after edits in two different places, each followed by a parse, doesn't parse everything
+#  between the edits again
+class IncrementalReuseChainTest(ParseTestCase):
+    def runTest(self):
+        from pyparsing import (
+            Keyword, Word, Forward, Group, Suppress, ZeroOrMore, Optional, oneOf, delimitedList, StringEnd,
+            alphas, nums, ParseException, ParseBaseException, ParserElement,
+        )
+
+        ident = Word(alphas, alphas + nums)
+        expr = Forward()
+        atom = ident | Word(nums) | Group(Suppress("(") + expr + Suppress(")"))
+        expr <<= atom + ZeroOrMore(oneOf("+ -") + atom)
+        assign = Group(ident + "=" + expr + ";")
+        call = Group(ident + "(" + Optional(delimitedList(expr)) + ")" + ";")
+        func_def = Group(Keyword("def") + ident + "(" + Optional(delimitedList(ident)) + ")" + ":" + expr + ";")
+        program = ZeroOrMore(func_def | call | assign) + StringEnd()
+
+        # (on separate lines, since parsing a Word counts as looking at the rest of its line, so it can only be reused from
+        #  another string where that line is the same)
+        middle = "\n".join("a%d = (b - %d) + c; f(a%d, %d);\ndef g%d(x): x + %d;" % (i, i, i, i, i, i) for i in range(20))
+        first = "x = 1;\n" + middle + "\ny = 2;"
+        # edited at the start
+        second = "x = f;\n" + middle + "\ny = 2;"
+        # then edited at the end
+        third = "x = f;\n" + middle + "\ny = 3 +;"
+
+        def parse(text):
+            """Get the results or the class and loc of the exception from parsing text, and how many lookups hit and
+            missed the cache."""
+            hits, misses = ParserElement.packrat_cache_stats[:2]
+            try:
+                result = program.parseString(text).asList()
+            except ParseBaseException as err:
+                result = (type(err), err.loc)
+            return result, (ParserElement.packrat_cache_stats[0] - hits, ParserElement.packrat_cache_stats[1] - misses)
+
+        def restart_incremental(cache_successes, hybrid_mode):
+            ParserElement._incrementalEnabled = False
+            ParserElement.enableIncremental(cache_successes=cache_successes, hybrid_mode=hybrid_mode)
+
+        was_packrat = ParserElement._packratEnabled
+        old_cache_size = getattr(ParserElement.packrat_cache, "size", None)
+        try:
+            ParserElement._incrementalEnabled = False
+            ParserElement._packratEnabled = False
+            ParserElement.enablePackrat(None)
+            expected = {}
+            for text in (first, second, third):
+                ParserElement.resetCache()
+                expected[text] = parse(text)[0]
+            self.assertEqual(expected[third][0], ParseException, "the third text should fail")
+
+            for cache_successes, hybrid_mode in [(False, False), (True, False), (True, True)]:
+                mode = "cache_successes=%r, hybrid_mode=%r" % (cache_successes, hybrid_mode)
+
+                # parse the third text after the first two
+                restart_incremental(cache_successes, hybrid_mode)
+                for text in (first, second):
+                    self.assertEqual(parse(text)[0], expected[text], mode)
+                result, chain_stats = parse(third)
+                self.assertEqual(result, expected[third], mode)
+
+                # parse the third text after only the second one, whose failures were all cached for it
+                restart_incremental(cache_successes, hybrid_mode)
+                self.assertEqual(parse(second)[0], expected[second], mode)
+                result, direct_stats = parse(third)
+                self.assertEqual(result, expected[third], mode)
+
+                # parse the third text on its own
+                restart_incremental(cache_successes, hybrid_mode)
+                result, cold_stats = parse(third)
+                self.assertEqual(result, expected[third], mode)
+
+                print_(mode, "(hits, misses):", chain_stats, "after both,", direct_stats, "after the second,", cold_stats, "on its own")
+                self.assertLess(direct_stats[1], cold_stats[1], mode)
+                if not cache_successes:
+                    # (successes reused from another string aren't cached for the string being parsed)
+                    self.assertGreaterEqual(chain_stats[0], direct_stats[0], mode)
+                    self.assertLessEqual(chain_stats[1], direct_stats[1], mode)
+        finally:
+            ParserElement._incrementalEnabled = False
+            ParserElement._incrementalWithResets = False
+            ParserElement._packratEnabled = False
+            if was_packrat:
+                ParserElement.enablePackrat(old_cache_size)
+            else:
+                ParserElement._parse = ParserElement._parseNoCache
+            ParserElement.resetCache()
+
 # [CPYPARSING] test that ParserElement.getIncrementalHighestLoc gives the highest loc that would be in the packrat cache
 #  without incremental mode, both during and after parsing, even when results (including ones from other strings) are
 #  reused, and that reused fatal failures are still fatal
