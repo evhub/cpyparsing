@@ -2676,6 +2676,9 @@ class ParserElement(object):
         hit_shift = 0  # [CPYPARSING] how far locations in the cache item we hit are from locations in instring
         hit_highest_loc_offset = 0
         hit_furthest_loc = None
+        hit_usefullness_obj = None
+        # [CPYPARSING] whether the hit is a cache item for another string (see below)
+        hit_is_foreign = False
         c_loc = loc
         instring_len = len(instring)
         packrat_context = _ParserElement_cls.packrat_context
@@ -2707,6 +2710,8 @@ class ParserElement(object):
                         hit = cache_item
                         hit_highest_loc_offset = cache_highest_loc_offset
                         hit_furthest_loc = cache_furthest_loc
+                        hit_usefullness_obj = cache_usefullness_obj
+                        hit_is_foreign = not is_instring
                         break
 
             # otherwise look for suffix hit
@@ -2729,6 +2734,8 @@ class ParserElement(object):
                     hit = cache_item
                     hit_highest_loc_offset = cache_highest_loc_offset
                     hit_furthest_loc = cache_furthest_loc
+                    hit_usefullness_obj = cache_usefullness_obj
+                    hit_is_foreign = True
                     # [CPYPARSING] (but its locations are locations in other_instring)
                     hit_shift = instring_len - len(other_instring)
                     break
@@ -2763,6 +2770,12 @@ class ParserElement(object):
                     # [CPYPARSING] (a fatal failure's exception loc is cached as ~loc; see _incremental_cache_failure)
                     hit_is_fatal = hit < 0
                     hit_loc = (~hit if hit_is_fatal else hit) + hit_shift
+                    # [CPYPARSING] a cache item for another string is only found for this one while this one shares
+                    #  a prefix or suffix with it where the item is, so it's cached for this one too, for parsing a
+                    #  later string that shares a prefix or suffix with this one but not with the other one (such as
+                    #  after edits in two different places, each in its own parse)
+                    if hit_is_foreign:
+                        _cache_set(cache, (self, instring, loc, lookup_bools, packrat_context), (~hit_loc if hit_is_fatal else hit_loc, hit_furthest_loc, hit_highest_loc_offset, hit_usefullness_obj))
                     # unlike _parseCache, we don't cache the full exception,
                     #  so we need to rebuild it here, which can make exceptions a bit wonky
                     #  [CPYPARSING] (a fatal failure is raised again as a ParseSyntaxException, whatever kind of
