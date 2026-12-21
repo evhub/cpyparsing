@@ -3754,6 +3754,10 @@ class ParserElement(object):
         elif isinstance(other, basestring):
             return self.matches(other)
         elif isinstance(other, ParserElement):
+            # [CPYPARSING] compile lazily compiled regexes first, so that elements compare the same way as if they'd
+            #  been compiled when the elements were built (see _LazyRegexAttr)
+            _compile_if_lazy(self)
+            _compile_if_lazy(other)
             return vars(self) == vars(other)
         return False
 
@@ -4303,6 +4307,431 @@ class CloseMatch(Token):
         raise _new_ParseException(instring, loc, self.errmsg, self)
 
 
+# [CPYPARSING] compile regexes lazily: Word, Char, Regex, and QuotedString compile their regex the first time
+#  it's needed rather than when they're built, if _regex_min_width can tell without compiling it that compiling
+#  it would succeed (without warnings) and that it can't match an empty string (so that mayReturnEmpty, which
+#  the elements that contain them read as soon as they're built, is False without matching it against one);
+#  otherwise (as for every invalid pattern, which so still raises when the element is built), they compile it
+#  when they're built, as pyparsing does. That makes building a big grammar (like Coconut's) faster, since
+#  compiling regexes is a good part of the work, and parsing a short string uses only a few of them.
+
+cdef extern from *:
+    """
+    /* the length of s if it's an exact str whose characters _cPyparsing_str_char can read (only on
+       Python 3 CPython), or -1 */
+    #if PY_MAJOR_VERSION >= 3 && CYTHON_COMPILING_IN_CPYTHON
+    static CYTHON_INLINE Py_ssize_t _cPyparsing_str_len(PyObject *s) {
+        if (!PyUnicode_CheckExact(s)) return -1;
+      #if PY_VERSION_HEX < 0x030C0000
+        if (PyUnicode_READY(s) < 0) { PyErr_Clear(); return -1; }
+      #endif
+        return PyUnicode_GET_LENGTH(s);
+    }
+    #define _cPyparsing_str_char(s, i) PyUnicode_READ_CHAR(s, i)
+    #else
+    #define _cPyparsing_str_len(s) ((void)(s), (Py_ssize_t)-1)
+    #define _cPyparsing_str_char(s, i) ((void)(s), (void)(i), (Py_UCS4)0)
+    #endif
+    """
+    Py_ssize_t _cPyparsing_str_len(object s)
+    Py_UCS4 _cPyparsing_str_char(object s, Py_ssize_t i)
+
+cdef enum:
+    _RE_END = 0x110000  # what _RegexScanner.at gives past the end of the pattern (since it isn't a character)
+    _RE_BIG = 0x100000  # widths are capped at this, which stands for unbounded
+    _RE_MAX_DEPTH = 32  # how deeply groups can be nested
+    # the kinds of escapes that _re_escape distinguishes
+    _RE_NOT_SIMPLE = 0  # an escape that isn't in the subset that _regex_min_width accepts
+    _RE_CHAR = 1  # a single character
+    _RE_CATEGORY = 2  # a category of characters (\d, \w, \s, or their opposites)
+    _RE_ASSERTION = 3  # a zero-width assertion (\b, \B, \A, or \Z)
+
+# the flags that _regex_min_width accepts
+_simple_regex_flags = int(re.IGNORECASE | re.MULTILINE | re.DOTALL | re.UNICODE)
+
+cdef class _RegexScanner(object):
+    """The state of _regex_min_width's scan of a pattern."""
+    cdef object pattern
+    cdef Py_ssize_t length
+    cdef Py_ssize_t i  # how far the scan has gotten
+    cdef set group_names
+    cdef Py_ssize_t num_groups  # how many capturing groups the scan has found
+
+    cdef inline Py_UCS4 at(self, Py_ssize_t j):
+        """Get the character at j, or _RE_END past the end of the pattern."""
+        if j < self.length:
+            return _cPyparsing_str_char(self.pattern, j)
+        return _RE_END
+
+cdef inline bint _re_is_digit(Py_UCS4 c):
+    return u"0" <= c <= u"9"
+
+cdef inline bint _re_is_ascii_alnum(Py_UCS4 c):
+    return u"0" <= c <= u"9" or u"a" <= c <= u"z" or u"A" <= c <= u"Z"
+
+cdef inline Py_ssize_t _re_mul(Py_ssize_t a, Py_ssize_t b):
+    """Multiply widths (capped at _RE_BIG)."""
+    if a == 0 or b == 0:
+        return 0
+    if a >= _RE_BIG or b >= _RE_BIG or a > _RE_BIG // b:
+        return _RE_BIG
+    return min(a * b, _RE_BIG)
+
+cdef bint _re_hex(_RegexScanner s, int num_digits, Py_UCS4* char):
+    """Scan exactly num_digits hexadecimal digits into char (if they make a valid character)."""
+    cdef Py_UCS4 c
+    cdef long value = 0
+    cdef int k
+    if s.i + num_digits > s.length:
+        return False
+    for k in range(num_digits):
+        c = s.at(s.i + k)
+        # (Cython would do arithmetic on a Py_UCS4 with Python strs)
+        if u"0" <= c <= u"9":
+            value = value * 16 + (<long>c - 48)  # (ord("0") == 48)
+        elif u"a" <= c <= u"f":
+            value = value * 16 + (<long>c - 87)  # (ord("a") - 10 == 87)
+        elif u"A" <= c <= u"F":
+            value = value * 16 + (<long>c - 55)  # (ord("A") - 10 == 55)
+        else:
+            return False
+    if value > 0x10FFFF:
+        return False
+    s.i += num_digits
+    char[0] = <Py_UCS4>value
+    return True
+
+cdef int _re_escape(_RegexScanner s, bint in_class, Py_UCS4* char):
+    """Scan the escape at s.i (a backslash), returning what kind of escape it is (and, for _RE_CHAR, its character
+    in char). Escapes whose meaning or validity differs between versions of Python (\\z, \\N{...}, octal escapes,
+    and backreferences, for example) are _RE_NOT_SIMPLE."""
+    cdef Py_UCS4 c = s.at(s.i + 1)
+    s.i += 2
+    if c == _RE_END:
+        return _RE_NOT_SIMPLE
+    if c in u"dDwWsS":
+        return _RE_CATEGORY
+    if c in u"bBAZ":
+        if not in_class:
+            return _RE_ASSERTION
+        if c != u"b":
+            return _RE_NOT_SIMPLE
+        char[0] = 8  # (\b is a backspace in a character class)
+        return _RE_CHAR
+    if c == u"a":
+        char[0] = 7
+    elif c == u"f":
+        char[0] = 12
+    elif c == u"n":
+        char[0] = 10
+    elif c == u"r":
+        char[0] = 13
+    elif c == u"t":
+        char[0] = 9
+    elif c == u"v":
+        char[0] = 11
+    elif c == u"x":
+        if not _re_hex(s, 2, char):
+            return _RE_NOT_SIMPLE
+    elif c == u"u":
+        if not _re_hex(s, 4, char):
+            return _RE_NOT_SIMPLE
+    elif c == u"U":
+        if not _re_hex(s, 8, char):
+            return _RE_NOT_SIMPLE
+    elif _re_is_ascii_alnum(c):
+        return _RE_NOT_SIMPLE
+    else:
+        char[0] = c  # (an escaped punctuation or non-ASCII character is just that character)
+    return _RE_CHAR
+
+cdef bint _re_class(_RegexScanner s):
+    """Scan the character class whose [ is just before s.i."""
+    cdef bint first = True
+    cdef int kind
+    cdef Py_UCS4 c
+    cdef Py_UCS4 lo = 0
+    cdef Py_UCS4 hi = 0
+    if s.at(s.i) == u"^":
+        s.i += 1
+    while True:
+        c = s.at(s.i)
+        if c == _RE_END:
+            return False
+        if c == u"]" and not first:
+            s.i += 1
+            return True
+        # (a [ in a character class could be a nested set, and so could a doubled -, &, ~, or |, which newer
+        #  versions of Python warn about)
+        if c == u"[" or c in u"-&~|" and s.at(s.i + 1) == c:
+            return False
+        if c == u"\\":
+            kind = _re_escape(s, True, &lo)
+            if kind == _RE_NOT_SIMPLE:
+                return False
+        else:
+            # (a - anywhere but at the start or the end of the class would be part of a range)
+            if c == u"-" and not first and s.at(s.i + 1) != u"]":
+                return False
+            s.i += 1
+            kind = _RE_CHAR
+            lo = c
+        first = False
+        if s.at(s.i) == u"-" and s.at(s.i + 1) != u"]":
+            # a range
+            s.i += 1
+            c = s.at(s.i)
+            if kind != _RE_CHAR or c == _RE_END or c in u"-[]&~|":
+                return False
+            if c == u"\\":
+                if _re_escape(s, True, &hi) != _RE_CHAR:
+                    return False
+            else:
+                s.i += 1
+                hi = c
+            if hi < lo:
+                return False
+
+cdef int _re_quantifier(_RegexScanner s, Py_ssize_t* q_min, Py_ssize_t* q_max):
+    """Scan the quantifier at s.i if there is one, returning 1 if there is (with its bounds in q_min and q_max), 0 if
+    there isn't, or -1 if it's not in the subset that _regex_min_width accepts."""
+    cdef Py_UCS4 c = s.at(s.i)
+    cdef Py_ssize_t j, lo, hi, lo_digits, hi_digits
+    if c == u"*":
+        s.i += 1
+        q_min[0] = 0
+        q_max[0] = _RE_BIG
+    elif c == u"+":
+        s.i += 1
+        q_min[0] = 1
+        q_max[0] = _RE_BIG
+    elif c == u"?":
+        s.i += 1
+        q_min[0] = 0
+        q_max[0] = 1
+    elif c == u"{":
+        # (only {m}, {m,}, {,n}, and {m,n}, with up to four digits each, rather than braces that are literals)
+        j = s.i + 1
+        lo = 0
+        lo_digits = 0
+        while _re_is_digit(s.at(j)):
+            lo = lo * 10 + (<long>s.at(j) - 48)  # (ord("0") == 48)
+            lo_digits += 1
+            j += 1
+        if s.at(j) == u",":
+            j += 1
+            hi = 0
+            hi_digits = 0
+            while _re_is_digit(s.at(j)):
+                hi = hi * 10 + (<long>s.at(j) - 48)
+                hi_digits += 1
+                j += 1
+            if not hi_digits:
+                if not lo_digits:
+                    return -1
+                hi = _RE_BIG
+        else:
+            hi = lo
+            hi_digits = lo_digits
+            if not lo_digits:
+                return -1
+        if s.at(j) != u"}" or lo_digits > 4 or hi_digits > 4 or hi < lo:
+            return -1
+        s.i = j + 1
+        q_min[0] = lo
+        q_max[0] = hi
+    else:
+        return 0
+    if s.at(s.i) == u"?":
+        s.i += 1
+    # (a quantifier of a quantifier is an error, except for possessive quantifiers on Python 3.11 and later)
+    if s.at(s.i) in u"*+?{":
+        return -1
+    return 1
+
+cdef bint _re_alternatives(_RegexScanner s, int depth, Py_ssize_t* lo, Py_ssize_t* hi):
+    """Scan the alternatives (separated by |) at s.i, up to a ) or the end of the pattern, getting the minimum and
+    maximum widths of what they can match."""
+    cdef Py_ssize_t alt_lo, alt_hi
+    cdef bint first = True
+    if depth > _RE_MAX_DEPTH:
+        return False
+    while True:
+        if not _re_sequence(s, depth, &alt_lo, &alt_hi):
+            return False
+        if first or alt_lo < lo[0]:
+            lo[0] = alt_lo
+        if first or alt_hi > hi[0]:
+            hi[0] = alt_hi
+        first = False
+        if s.at(s.i) != u"|":
+            return True
+        s.i += 1
+
+cdef bint _re_sequence(_RegexScanner s, int depth, Py_ssize_t* lo, Py_ssize_t* hi):
+    """Scan the sequence of items at s.i, up to a |, a ), or the end of the pattern, getting the minimum and maximum
+    widths of what it can match."""
+    cdef Py_UCS4 c
+    cdef Py_UCS4 char = 0
+    cdef Py_ssize_t item_lo, item_hi, q_min, q_max, name_start
+    cdef bint repeatable
+    cdef int look, kind, quantified
+    lo[0] = hi[0] = 0
+    while True:
+        c = s.at(s.i)
+        if c == _RE_END or c == u"|" or c == u")":
+            return True
+        repeatable = True
+        if c == u"(":
+            s.i += 1
+            look = 0  # (1 for a lookahead, 2 for a lookbehind)
+            if s.at(s.i) != u"?":
+                s.num_groups += 1
+            else:
+                c = s.at(s.i + 1)
+                if c == u":":
+                    s.i += 2
+                elif c == u"=" or c == u"!":
+                    s.i += 2
+                    look = 1
+                elif c == u"<" and (s.at(s.i + 2) == u"=" or s.at(s.i + 2) == u"!"):
+                    s.i += 3
+                    look = 2
+                elif c == u"P" and s.at(s.i + 2) == u"<":
+                    # a named group (with an ASCII identifier as its name)
+                    s.i += 3
+                    name_start = s.i
+                    c = s.at(s.i)
+                    if not (c == u"_" or _re_is_ascii_alnum(c) and not _re_is_digit(c)):
+                        return False
+                    while True:
+                        c = s.at(s.i)
+                        if not (c == u"_" or _re_is_ascii_alnum(c)):
+                            break
+                        s.i += 1
+                    if c != u">":
+                        return False
+                    name = s.pattern[name_start:s.i]
+                    if name in s.group_names:
+                        return False
+                    s.group_names.add(name)
+                    s.num_groups += 1
+                    s.i += 1
+                else:
+                    # (inline flags, comments, named backreferences, conditionals, atomic groups, etc.)
+                    return False
+            # (Python 3.4 and older only support 99 capturing groups)
+            if s.num_groups > 99:
+                return False
+            if not _re_alternatives(s, depth + 1, &item_lo, &item_hi) or s.at(s.i) != u")":
+                return False
+            s.i += 1
+            if look:
+                # (lookbehinds must have a fixed width)
+                if look == 2 and (item_lo != item_hi or item_hi > 1000):
+                    return False
+                item_lo = item_hi = 0
+                repeatable = False
+        elif c == u"[":
+            s.i += 1
+            if not _re_class(s):
+                return False
+            item_lo = item_hi = 1
+        elif c == u".":
+            s.i += 1
+            item_lo = item_hi = 1
+        elif c == u"^" or c == u"$":
+            s.i += 1
+            item_lo = item_hi = 0
+            repeatable = False
+        elif c == u"\\":
+            kind = _re_escape(s, False, &char)
+            if kind == _RE_NOT_SIMPLE:
+                return False
+            if kind == _RE_ASSERTION:
+                item_lo = item_hi = 0
+                repeatable = False
+            else:
+                item_lo = item_hi = 1
+        elif c in u"*+?{":
+            # (nothing to repeat, or a literal brace)
+            return False
+        else:
+            s.i += 1
+            item_lo = item_hi = 1
+        quantified = _re_quantifier(s, &q_min, &q_max)
+        if quantified < 0:
+            return False
+        if quantified:
+            # (only repeating what has to match at least one character, since some versions of Python don't allow
+            #  repeating what could match an empty string)
+            if not repeatable or item_lo < 1:
+                return False
+            item_lo = _re_mul(item_lo, q_min)
+            item_hi = _re_mul(item_hi, q_max)
+        lo[0] = min(lo[0] + item_lo, _RE_BIG)
+        hi[0] = min(hi[0] + item_hi, _RE_BIG)
+
+cdef Py_ssize_t _regex_min_width(pattern, flags) except -2:
+    """Get the minimum width of what the given regex can match (as re would compute it), if we can tell without
+    compiling it that compiling it would succeed, without any warnings, on every version of Python (by checking that
+    it's an exact str that only uses a simple subset of regex syntax and flags), or else -1 (always on Python 2, and
+    on implementations other than CPython)."""
+    cdef _RegexScanner s
+    cdef Py_ssize_t lo = 0
+    cdef Py_ssize_t hi = 0
+    cdef Py_ssize_t length = _cPyparsing_str_len(pattern)
+    if length < 0:
+        return -1
+    if not isinstance(flags, int) or flags | _simple_regex_flags != _simple_regex_flags:
+        return -1
+    s = _RegexScanner.__new__(_RegexScanner)
+    s.pattern = pattern
+    s.length = length
+    s.i = 0
+    s.group_names = set()
+    s.num_groups = 0
+    if not _re_alternatives(s, 0, &lo, &hi) or s.i != length:
+        return -1
+    return lo
+
+def _simple_regex_min_width(pattern, flags=0):
+    """Python-level access to _regex_min_width, for testing."""
+    return _regex_min_width(pattern, flags)
+
+cdef class _LazyRegexAttr(object):
+    """Descriptor for the re or re_match attribute of an element whose regex is compiled lazily (see
+    _regex_min_width): the first time either attribute is needed, it compiles the regex (with the element's
+    _compile_lazy_regex method) and sets the attribute on the element, where it's found from then on (since this is
+    a non-data descriptor). An element copied or pickled before its regex is compiled compiles it when it's first
+    needed, too. Threads may compile an element's regex at the same time, which is harmless: each attribute is set
+    with dict.setdefault (which is atomic, also on free-threaded builds), re before re_match, so they all end up
+    using the same compiled regex (re's cache can give them different but equivalent ones), and re_match is always
+    the match method of re."""
+    cdef bint is_re_match
+
+    def __init__(self, is_re_match):
+        self.is_re_match = is_re_match
+
+    def __get__(self, elem, elem_type):
+        if elem is None:
+            return self
+        elem_dict = elem.__dict__
+        try:
+            compiled = elem_dict["re"]
+        except KeyError:
+            compiled = elem_dict.setdefault("re", elem._compile_lazy_regex())
+        if not self.is_re_match:
+            return compiled
+        return elem_dict.setdefault("re_match", compiled.match)
+
+cdef object _compile_if_lazy(elem):
+    """Compile the regex of elem now if it's compiled lazily and hasn't been compiled yet."""
+    if isinstance(getattr(type(elem), "re_match", None), _LazyRegexAttr):
+        elem.re_match
+        elem.re
+
+
 class Word(Token):
     """Token for matching words composed of allowed character sets.
     Defined with string containing all allowed initial characters, an
@@ -4405,13 +4834,19 @@ class Word(Token):
             if self.asKeyword:
                 self.reString = r"\b" + self.reString + r"\b"
 
-            try:
-                self.re = re.compile(self.reString)
-            except Exception:
-                self.re = None
-            else:
-                self.re_match = self.re.match
+            # [CPYPARSING] compile the regex lazily if we can (see _regex_min_width)
+            if _regex_min_width(self.reString, 0) > 0:
+                # (so that _WordRegex's _LazyRegexAttr gets it)
+                del self.re
                 self.__class__ = _WordRegex
+            else:
+                try:
+                    self.re = re.compile(self.reString)
+                except Exception:
+                    self.re = None
+                else:
+                    self.re_match = self.re.match
+                    self.__class__ = _WordRegex
 
     # # [CPYPARSING] make safe
     # @returns_excs
@@ -4517,6 +4952,10 @@ class _WordRegex(Word):
         self._update_furthest_loc_for_regex(instring, loc)
         return loc, result.group()
 
+    # [CPYPARSING] compile the regex lazily (see _LazyRegexAttr)
+    def _compile_lazy_regex(self):
+        return re.compile(self.reString)
+
 
 class Char(_WordRegex):
     """A short-cut class for defining ``Word(characters, exact=1)``,
@@ -4528,8 +4967,13 @@ class Char(_WordRegex):
         self.reString = "[%s]" % _escapeRegexRangeChars(''.join(self.initChars))
         if asKeyword:
             self.reString = r"\b%s\b" % self.reString
-        self.re = re.compile(self.reString)
-        self.re_match = self.re.match
+        # [CPYPARSING] compile the regex lazily if we can (see _regex_min_width)
+        if _regex_min_width(self.reString, 0) > 0:
+            # (so that _WordRegex's _LazyRegexAttr gets it)
+            del self.re
+        else:
+            self.re = re.compile(self.reString)
+            self.re_match = self.re.match
 
 
 class Regex(Token):
@@ -4572,15 +5016,21 @@ class Regex(Token):
             self.pattern = pattern
             self.flags = flags
 
-            try:
-                self.re = re.compile(self.pattern, self.flags)
+            # [CPYPARSING] compile the regex lazily if we can (see _regex_min_width)
+            lazy = _regex_min_width(pattern, flags) > 0
+            if lazy:
                 self.reString = self.pattern
-            except sre_constants.error:
-                warnings.warn("invalid pattern (%s) passed to Regex" % pattern,
-                              SyntaxWarning, stacklevel=2)
-                raise
+            else:
+                try:
+                    self.re = re.compile(self.pattern, self.flags)
+                    self.reString = self.pattern
+                except sre_constants.error:
+                    warnings.warn("invalid pattern (%s) passed to Regex" % pattern,
+                                  SyntaxWarning, stacklevel=2)
+                    raise
 
         elif hasattr(pattern, 'pattern') and hasattr(pattern, 'match'):
+            lazy = False
             self.re = pattern
             self.pattern = self.reString = pattern.pattern
             self.flags = flags
@@ -4588,12 +5038,17 @@ class Regex(Token):
         else:
             raise TypeError("Regex may only be constructed with a string or a compiled RE object")
 
-        self.re_match = self.re.match
+        if lazy:
+            # (so that Regex's _LazyRegexAttr gets it)
+            del self.re
+        else:
+            self.re_match = self.re.match
 
         self.name = _ustr(self)
         self.errmsg = "Expected " + self.name
         self.mayIndexError = False
-        self.mayReturnEmpty = self.re_match("") is not None
+        # [CPYPARSING] a lazily compiled regex can't match an empty string (see _regex_min_width)
+        self.mayReturnEmpty = not lazy and self.re_match("") is not None
         self.asGroupList = asGroupList
         self.asMatch = asMatch
         if self.asGroupList:
@@ -4730,6 +5185,15 @@ class Regex(Token):
                 return self.re.sub(repl, tokens[0])
         return self.addParseAction(pa)
 
+    # [CPYPARSING] compile the regex lazily (see _LazyRegexAttr)
+    def _compile_lazy_regex(self):
+        try:
+            return re.compile(self.pattern, self.flags)
+        except sre_constants.error:
+            warnings.warn("invalid pattern (%s) passed to Regex" % self.pattern,
+                          SyntaxWarning, stacklevel=2)
+            raise
+
 class QuotedString(Token):
     r"""
     Token for matching strings that are delimited by quoting characters.
@@ -4820,14 +5284,20 @@ class QuotedString(Token):
             self.escCharReplacePattern = re.escape(self.escChar) + "(.)"
         self.pattern += (r')*%s' % re.escape(self.endQuoteChar))
 
-        try:
-            self.re = re.compile(self.pattern, self.flags)
+        # [CPYPARSING] compile the regex lazily if we can (see _regex_min_width)
+        if _regex_min_width(self.pattern, self.flags) > 0:
+            # (so that QuotedString's _LazyRegexAttr gets it)
+            del self.re
             self.reString = self.pattern
-            self.re_match = self.re.match
-        except sre_constants.error:
-            warnings.warn("invalid pattern (%s) passed to Regex" % self.pattern,
-                          SyntaxWarning, stacklevel=2)
-            raise
+        else:
+            try:
+                self.re = re.compile(self.pattern, self.flags)
+                self.reString = self.pattern
+                self.re_match = self.re.match
+            except sre_constants.error:
+                warnings.warn("invalid pattern (%s) passed to Regex" % self.pattern,
+                              SyntaxWarning, stacklevel=2)
+                raise
 
         self.name = _ustr(self)
         self.errmsg = "Expected " + self.name
@@ -4923,6 +5393,22 @@ class QuotedString(Token):
             self.strRepr = "quoted string, starting with %s ending with %s" % (self.quoteChar, self.endQuoteChar)
 
         return self.strRepr
+
+    # [CPYPARSING] compile the regex lazily (see _LazyRegexAttr)
+    def _compile_lazy_regex(self):
+        try:
+            return re.compile(self.pattern, self.flags)
+        except sre_constants.error:
+            warnings.warn("invalid pattern (%s) passed to Regex" % self.pattern,
+                          SyntaxWarning, stacklevel=2)
+            raise
+
+
+# [CPYPARSING] compile regexes lazily (see _LazyRegexAttr)
+for _lazy_regex_cls in (_WordRegex, Regex, QuotedString):
+    _lazy_regex_cls.re = _LazyRegexAttr(False)
+    _lazy_regex_cls.re_match = _LazyRegexAttr(True)
+del _lazy_regex_cls
 
 
 class CharsNotIn(Token):

@@ -5261,6 +5261,224 @@ class FreeThreadingTest(ParseTestCase):
         import cPyparsing
         self.assertFalse(sys._is_gil_enabled(), "importing %r re-enabled the GIL" % (cPyparsing.__file__,))
 
+# [CPYPARSING] test that elements compile their regexes lazily when they can, and that they work the same way as when
+#  they compile them when they're built
+class LazyRegexTest(ParseTestCase):
+    def runTest(self):
+        import copy
+        import pickle
+        import random
+        import re
+        import threading
+        import warnings
+        try:
+            from re import _parser as sre_parse
+        except ImportError:
+            import sre_parse
+        import cPyparsing
+        from pyparsing import Regex, Word, Char, QuotedString, nums, alphas
+
+        # (only on Python 3 CPython)
+        can_be_lazy = cPyparsing._simple_regex_min_width("a") == 1
+        print_("can be lazy:", can_be_lazy)
+
+        def is_lazy(elem):
+            return "re" not in vars(elem) and "re_match" not in vars(elem)
+
+        def check_compiled(elem, msg):
+            self.assertFalse(is_lazy(elem), msg)
+            flags = getattr(elem, "flags", 0)
+            self.assertEqual(elem.re.pattern, elem.reString, msg)
+            self.assertEqual(elem.re.flags, re.compile(elem.reString, flags).flags, msg)
+            self.assertTrue(elem.re_match.__self__ is elem.re, msg)
+
+        def lazy_elems():
+            """Get new elements whose regexes can be compiled lazily, with what they should parse from a string."""
+            return [
+                (Regex(r"(?!==|=>)=", re.U), "= 1", "="),
+                (Regex(r"[+-]?\d+(?:\.\d*)?"), "-12.5x", "-12.5"),
+                (Regex(r"(?P<key>\w+)=(?P<value>\w*)"), "a=b", "a=b"),
+                (Regex(r"(?<![\w.])x\b", re.I), "X y", "X"),
+                (Word(nums), "123 4", "123"),
+                (Word(alphas, nums, asKeyword=True), "a1 b", "a1"),
+                (Char("xyz"), "yx", "y"),
+                (QuotedString('"', escChar="\\"), '"a\\"b" c', 'a"b'),
+            ]
+
+        for elem, instring, expected in lazy_elems():
+            msg = "%r: %r" % (elem, instring)
+            self.assertEqual(is_lazy(elem), can_be_lazy, msg)
+            if not isinstance(elem, QuotedString):
+                self.assertFalse(elem.mayReturnEmpty, msg)
+            self.assertEqual(str(elem), str(elem.copy()), msg)
+
+            # copying or pickling an element before its regex is compiled gives one that compiles it lazily too
+            copies = [elem.copy(), copy.copy(elem)]
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                copies.append(pickle.loads(pickle.dumps(elem, protocol)))
+            for elem_copy in copies:
+                self.assertEqual(type(elem_copy), type(elem), msg)
+                self.assertEqual(is_lazy(elem_copy), can_be_lazy, msg)
+                self.assertEqual(elem_copy.parseString(instring)[0], expected, msg)
+                check_compiled(elem_copy, msg)
+            self.assertEqual(is_lazy(elem), can_be_lazy, msg)
+
+            # parsing compiles the regex
+            self.assertEqual(elem.parseString(instring)[0], expected, msg)
+            check_compiled(elem, msg)
+
+            # and so do copying or pickling an element after its regex is compiled
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                elem_copy = pickle.loads(pickle.dumps(elem, protocol))
+                check_compiled(elem_copy, msg)
+                self.assertEqual(elem_copy.parseString(instring)[0], expected, msg)
+            check_compiled(elem.copy(), msg)
+
+        # getting either attribute compiles the regex
+        for attr in ("re", "re_match", "reString", "pattern"):
+            for elem, instring, expected in lazy_elems():
+                if not hasattr(elem, attr):
+                    continue
+                msg = "%r: %r" % (elem, attr)
+                getattr(elem, attr)
+                copies = [elem.copy(), pickle.loads(pickle.dumps(elem))]
+                if attr in ("re", "re_match"):
+                    check_compiled(elem, msg)
+                else:
+                    self.assertEqual(is_lazy(elem), can_be_lazy, msg)
+                for elem_copy in copies:
+                    self.assertEqual(elem_copy.parseString(instring)[0], expected, msg)
+                    check_compiled(elem_copy, msg)
+
+        # elements compare the same way whether their regexes have been compiled or not
+        for compile_first in (False, True):
+            first, second = Regex("abc"), Regex("abc")
+            if compile_first:
+                first.re
+            else:
+                second.re_match
+            self.assertEqual(first, second)
+            self.assertEqual(second, first)
+            self.assertNotEqual(first, Regex("abd"))
+            first, second = Word(nums), Word(nums)
+            second.re
+            self.assertEqual(first, second)
+            self.assertNotEqual(first, Word(alphas))
+
+        # regexes that could match an empty string, compiled regexes, and regexes outside the subset of regex syntax that
+        #  cPyparsing knows are valid are compiled when they're built
+        for elem, may_return_empty in [
+            (Regex(r"\b"), False),
+            (Regex(r"a*"), True),
+            (Regex(r"(?=a)"), False),
+            (Regex(r"(?!a)"), True),
+            (Regex(r"$"), True),
+            (Regex(re.compile(r"a+")), False),
+            (Regex(r"(a)\1"), False),
+            (Regex(r"(?i)abc"), False),
+            (Regex(r"a b", re.X), False),
+        ]:
+            msg = repr(elem)
+            check_compiled(elem, msg)
+            self.assertEqual(elem.mayReturnEmpty, may_return_empty, msg)
+
+        # (including ones that newer versions of Python warn about when they're compiled, which still warn when the
+        #  element is built)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            elem = Word("ab&&")
+        check_compiled(elem, repr(elem))
+        if sys.version_info >= (3, 7):
+            self.assertTrue(any(issubclass(w.category, FutureWarning) for w in caught), repr(elem))
+
+        # an invalid pattern still raises when the Regex is built
+        for pattern in ["a(", "a)", "[a", "*a", "a{2,1}", "(?<=a|bc)x", r"(?P<n>a)(?P<n>b)", r"x\1"]:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                self.assertRaises(re.error, Regex, pattern)
+            self.assertTrue(any(issubclass(w.category, SyntaxWarning) for w in caught), pattern)
+        self.assertRaises(re.error, Char, "")
+
+        # _simple_regex_min_width only accepts patterns that compile, without warnings, to a regex with that minimum
+        #  width (as re itself computes it)
+        for pattern, flags, expected_width in [
+            (r"(?!==|=>)=", re.U, 1),
+            (r"and\b", re.U, 3),
+            (r"(?P<year>\d{4})-(?P<month>\d\d)", 0, 7),
+            (r"[^\W\d]\w*", re.U, 1),
+            (r"(?:\\\n|[^\n])*x|ab", re.M | re.S, 1),
+            (u"\\u03bb[\u00e0-\u00ff]", re.I, 2),
+            (r".*", 0, 0),
+            (r"(?!if\b|in\b)", re.U, 0),
+            ("", 0, 0),
+            (r"(a)\1", 0, -1),
+            (r"a b", re.X, -1),
+            (r"(?i)a", 0, -1),
+            (r"[&&]", 0, -1),
+            (r"a{,}", 0, -1),
+            (r"a*+", 0, -1),
+            (r"(?:a*)*", 0, -1),
+            # (Python 3.4 and older only support 99 capturing groups)
+            ("(a)" * 98 + "(?P<b>b)", 0, 99),
+            ("(a)" * 99 + "(?P<b>b)", 0, -1),
+            ("(?:(a))" * 100, 0, -1),
+        ]:
+            expected = expected_width if can_be_lazy else -1
+            self.assertEqual(cPyparsing._simple_regex_min_width(pattern, flags), expected, pattern)
+        self.assertEqual(cPyparsing._simple_regex_min_width(b"a"), -1)
+        tokens = [
+            "a", "-", "&", "~", "|", "]", "}", ",", "#", ":", "=", "<", ">", "\u00e0", r"\d", r"\W", r"\b", r"\B", r"\A",
+            r"\Z", r"\z", r"\.", r"\-", "\\\\", r"\n", r"\x41", r"\x4", r"\u03bb", r"\U00110000", r"\1", r"\0", r"\q",
+            r"\N{EM DASH}", "\\", "[", "[^", "[]", "(", ")", "(?:", "(?P<n>", "(?P=n)", "(?=", "(?!", "(?<=", "(?<!", "(?#",
+            "(?i)", "(?>", "*", "+", "?", "{2}", "{1,3}", "{,2}", "{2,}", "{3,1}", "{", "|", ".", "^", "$", "a-z", "z-a",
+            "*?", "*+", "--", "&&",
+        ]
+        rng = random.Random(0)
+        num_accepted = 0
+        for _ in range(5000):
+            pattern = "".join(rng.choice(tokens) for _ in range(rng.randint(1, 8)))
+            flags = rng.choice([0, re.U, re.I | re.M | re.S, re.X])
+            width = cPyparsing._simple_regex_min_width(pattern, flags)
+            if width < 0:
+                continue
+            num_accepted += 1
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                compiled = re.compile(pattern, flags)
+            self.assertEqual(width, min(sre_parse.parse(pattern, flags).getwidth()[0], 0x100000), pattern)
+            if width > 0:
+                self.assertTrue(compiled.match("") is None, pattern)
+        print_("accepted", num_accepted, "random patterns")
+        if can_be_lazy:
+            self.assertGreater(num_accepted, 100)
+
+        # threads can compile the same elements' regexes at once
+        elems = [Regex(r"x%d[a-z]+" % i) for i in range(200)] + [Word("y", nums + "abc") for i in range(200)]
+        start = threading.Event()
+        errors = []
+        def use_elems(re_first):
+            start.wait()
+            try:
+                for i, elem in enumerate(elems):
+                    instring = ("x%dabc" if i < 200 else "y%dabc") % (i % 200)
+                    if re_first:
+                        self.assertEqual(elem.re.pattern, elem.reString)
+                    self.assertEqual(elem.re_match(instring).group(), instring)
+                    # (all threads end up using the same compiled regex)
+                    self.assertTrue(elem.re_match.__self__ is elem.re)
+                    self.assertEqual(elem.parseImpl(instring, 0)[0], len(instring))
+            except Exception as err:
+                errors.append(err)
+        threads = [threading.Thread(target=use_elems, args=(i % 2 == 0,)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        start.set()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        for elem in elems:
+            check_compiled(elem, repr(elem))
+
 def makeTestSuite():
     import inspect
     suite = TestSuite()
