@@ -5428,7 +5428,7 @@ class LazyRegexTest(ParseTestCase):
         self.assertEqual(cPyparsing._simple_regex_min_width(b"a"), -1)
         tokens = [
             "a", "-", "&", "~", "|", "]", "}", ",", "#", ":", "=", "<", ">", "\u00e0", r"\d", r"\W", r"\b", r"\B", r"\A",
-            r"\Z", r"\z", r"\.", r"\-", "\\\\", r"\n", r"\x41", r"\x4", r"\u03bb", r"\U00110000", r"\1", r"\0", r"\q",
+            r"\Z", r"\z", r"\.", r"\-", "\\\\", r"\n", r"\x41", r"\x4", "\\u03bb", "\\U00110000", r"\1", r"\0", r"\q",
             r"\N{EM DASH}", "\\", "[", "[^", "[]", "(", ")", "(?:", "(?P<n>", "(?P=n)", "(?=", "(?!", "(?<=", "(?<!", "(?#",
             "(?i)", "(?>", "*", "+", "?", "{2}", "{1,3}", "{,2}", "{2,}", "{3,1}", "{", "|", ".", "^", "$", "a-z", "z-a",
             "*?", "*+", "--", "&&",
@@ -5469,12 +5469,17 @@ class LazyRegexTest(ParseTestCase):
                     self.assertEqual(elem.parseImpl(instring, 0)[0], len(instring))
             except Exception as err:
                 errors.append(err)
-        threads = [threading.Thread(target=use_elems, args=(i % 2 == 0,)) for i in range(8)]
-        for thread in threads:
-            thread.start()
-        start.set()
-        for thread in threads:
-            thread.join()
+        if sys.platform in ("emscripten", "wasi"):
+            # (WebAssembly builds, like Pyodide's, can't start threads)
+            start.set()
+            use_elems(True)
+        else:
+            threads = [threading.Thread(target=use_elems, args=(i % 2 == 0,)) for i in range(8)]
+            for thread in threads:
+                thread.start()
+            start.set()
+            for thread in threads:
+                thread.join()
         self.assertEqual(errors, [])
         for elem in elems:
             check_compiled(elem, repr(elem))
