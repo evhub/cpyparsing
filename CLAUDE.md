@@ -60,7 +60,6 @@ Bump `development_version` in `constants.py`, run `python constants.py` so that 
 
 - **Incremental parsing** (`ParserElement.enableIncremental()`) — Reuses caches across parses of strings with common prefixes/suffixes. Does not fully preserve parse exception error messages.
 - **Hybrid incremental mode** — Variant of incremental parsing enabled via `hybrid_mode=True`.
-- **Lazily compiled regexes** — `Word`, `Char`, `Regex`, and `QuotedString` compile their regex the first time it's needed (through the `_LazyRegexAttr` descriptors for `re` and `re_match`) when `_regex_min_width` can tell, by scanning the pattern for a simple subset of regex syntax that every supported Python compiles without errors or warnings, that it can't match an empty string (so that `mayReturnEmpty`, which other elements read when they're built, is `False`); otherwise (including for every invalid pattern) they compile it in `__init__` as pyparsing does. Only on Python 3 CPython.
 - Additional diagnostic flags: `warn_on_incremental_multiline_regex`, `warn_on_undefined_ParseResults_name`.
 
 ### Class hierarchy (key base classes)
