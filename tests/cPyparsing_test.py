@@ -5292,6 +5292,21 @@ class LazyRegexTest(ParseTestCase):
             self.assertEqual(elem.re.flags, re.compile(elem.reString, flags).flags, msg)
             self.assertTrue(elem.re_match.__self__ is elem.re, msg)
 
+        # (Python 2 can't pickle the match method of a compiled regex, which an element whose regex has been
+        #  compiled keeps as re_match, so it can't pickle those elements)
+        try:
+            pickle.dumps(re.compile("a").match)
+        except Exception:
+            can_pickle_compiled = False
+        else:
+            can_pickle_compiled = True
+
+        def pickled_copies(elem):
+            """Copy elem by pickling it with each protocol (if it can be pickled)."""
+            if not can_pickle_compiled and "re_match" in vars(elem):
+                return []
+            return [pickle.loads(pickle.dumps(elem, protocol)) for protocol in range(pickle.HIGHEST_PROTOCOL + 1)]
+
         def lazy_elems():
             """Get new elements whose regexes can be compiled lazily, with what they should parse from a string."""
             return [
@@ -5313,9 +5328,9 @@ class LazyRegexTest(ParseTestCase):
             self.assertEqual(str(elem), str(elem.copy()), msg)
 
             # copying or pickling an element before its regex is compiled gives one that compiles it lazily too
-            copies = [elem.copy(), copy.copy(elem)]
-            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
-                copies.append(pickle.loads(pickle.dumps(elem, protocol)))
+            copies = [elem.copy(), copy.copy(elem)] + pickled_copies(elem)
+            if can_be_lazy:
+                self.assertEqual(len(copies), pickle.HIGHEST_PROTOCOL + 3, msg)
             for elem_copy in copies:
                 self.assertEqual(type(elem_copy), type(elem), msg)
                 self.assertEqual(is_lazy(elem_copy), can_be_lazy, msg)
@@ -5328,8 +5343,7 @@ class LazyRegexTest(ParseTestCase):
             check_compiled(elem, msg)
 
             # and so do copying or pickling an element after its regex is compiled
-            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
-                elem_copy = pickle.loads(pickle.dumps(elem, protocol))
+            for elem_copy in pickled_copies(elem):
                 check_compiled(elem_copy, msg)
                 self.assertEqual(elem_copy.parseString(instring)[0], expected, msg)
             check_compiled(elem.copy(), msg)
@@ -5341,7 +5355,7 @@ class LazyRegexTest(ParseTestCase):
                     continue
                 msg = "%r: %r" % (elem, attr)
                 getattr(elem, attr)
-                copies = [elem.copy(), pickle.loads(pickle.dumps(elem))]
+                copies = [elem.copy()] + pickled_copies(elem)
                 if attr in ("re", "re_match"):
                     check_compiled(elem, msg)
                 else:
@@ -5384,6 +5398,7 @@ class LazyRegexTest(ParseTestCase):
 
         # (including ones that newer versions of Python warn about when they're compiled, which still warn when the
         #  element is built)
+        re.purge()  # (so that re doesn't reuse what it compiled for this when the test ran before)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             elem = Word("ab&&")
