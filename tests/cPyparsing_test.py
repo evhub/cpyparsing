@@ -6269,8 +6269,9 @@ class DeepNestingTest(ParseTestCase):
         from pyparsing import Literal, Forward, Group, Suppress
 
         if not cPyparsing._can_check_stack():
-            # (Python knows how deep the stack can get, but we don't)
+            # (Python could know how deep the stack can get, but we don't)
             import platform
+            self.assertFalse(sys.platform in ("win32", "darwin"))
             self.assertFalse(sys.platform.startswith("linux") and platform.libc_ver()[0] == "glibc")
             return
         nested = Forward()
