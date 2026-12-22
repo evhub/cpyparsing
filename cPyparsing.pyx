@@ -39,9 +39,9 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 # [CPYPARSING] automatically updated by constants.py prior to compilation
 __version__ = "2.4.7.2.6.0"
-__versionTime__ = "22 Dec 2026 05:58 UTC"
+__versionTime__ = "22 Dec 2026 10:02 UTC"
 _FILE_NAME = "cPyparsing.pyx"
-_WRAP_CALL_LINE_NUM = 1698
+_WRAP_CALL_LINE_NUM = 1850
 
 # [CPYPARSING] author
 __author__ = "Evan Hubinger <evanjhub@gmail.com>"
@@ -114,11 +114,10 @@ try:
 except ImportError:
     from itertools import ifilterfalse as filterfalse
 
-# [CPYPARSING] remove lock
-# try:
-#     from _thread import RLock
-# except ImportError:
-#     from threading import RLock
+try:
+    from _thread import RLock
+except ImportError:
+    from threading import RLock
 
 try:
     # Python 3
@@ -609,11 +608,20 @@ cdef Py_ssize_t _incremental_highest_loc = 0
 cdef object _incremental_highest_instring = None
 cdef Py_ssize_t _incremental_running_highest_loc = 0
 
+cdef _set_incremental_highest_instring(instring):
+    """Set _incremental_highest_instring, which other threads could be using."""
+    global _incremental_highest_instring
+    _lock()
+    old_instring = _incremental_highest_instring
+    _incremental_highest_instring = instring
+    _unlock()
+    _keep_for_readers(old_instring)
+
 cdef _end_incremental_highest_loc(instring, outer_highest_instring, Py_ssize_t outer_highest_loc, Py_ssize_t outer_running_highest_loc):
     """Go back to tracking the highest loc parsed at in the parse that called the one that's ending (see
     _incremental_highest_loc), which got as high as this one did if it's parsing the same string, or else record how
     high parsing instring got, since the outermost call parsing it is ending."""
-    global _incremental_highest_loc, _incremental_highest_instring, _incremental_running_highest_loc
+    global _incremental_highest_loc, _incremental_running_highest_loc
     cdef Py_ssize_t running_highest_loc
     if _incremental_highest_loc > _incremental_running_highest_loc:
         _incremental_running_highest_loc = _incremental_highest_loc
@@ -622,7 +630,7 @@ cdef _end_incremental_highest_loc(instring, outer_highest_instring, Py_ssize_t o
             _incremental_highest_loc = outer_highest_loc
     else:
         running_highest_loc = _incremental_running_highest_loc
-        _incremental_highest_instring = outer_highest_instring
+        _set_incremental_highest_instring(outer_highest_instring)
         _incremental_highest_loc = outer_highest_loc
         _incremental_running_highest_loc = outer_running_highest_loc
         highest_locs = _ParserElement_cls._incremental_highest_locs
@@ -792,9 +800,112 @@ class _ParseResultsWithOffset(object):
 
 # [CPYPARSING] make it possible to pickle classes with C-level slots
 try:
-    from copyreg import __newobj__ as _copyreg_newobj
+    from copyreg import __newobj__ as _copyreg_newobj, _slotnames as _copyreg_slotnames
 except ImportError:
-    from copy_reg import __newobj__ as _copyreg_newobj
+    from copy_reg import __newobj__ as _copyreg_newobj, _slotnames as _copyreg_slotnames
+
+# [CPYPARSING] the C-level slots of the classes below aren't safe to use from multiple threads by themselves on
+#  free-threaded Python, since one thread could be about to use what another one is replacing (and so freeing). So (all of
+#  this does nothing with the GIL):
+#  - what's in a slot (or a C-level global variable) that could be used by another thread is only replaced while holding
+#    the lock (without doing anything else, other than setting other slots, so that they all change at once)
+#  - it's only gotten either while holding the lock too or between start_reading and stop_reading (as while parsing, so
+#    that parsing doesn't have to keep locking), in which case what replaces it has to call _keep_for_readers on it
+#    afterwards, which keeps it from being freed until nothing is reading
+#  - without holding the lock, putting what's in a slot in a variable (or returning it) has to go through _read, since
+#    Cython gets it from the slot twice then (once to add a reference to it), and it could be replaced in between
+cdef extern from *:
+    """
+    #ifdef Py_GIL_DISABLED
+    typedef struct _cPyparsing_kept_t {
+        PyObject *obj;
+        struct _cPyparsing_kept_t *next;
+    } _cPyparsing_kept_t;
+    static PyMutex _cPyparsing_mutex = {0};
+    static Py_ssize_t _cPyparsing_num_reading = 0;
+    static _cPyparsing_kept_t *_cPyparsing_kept = NULL;
+    static CYTHON_INLINE void _cPyparsing_lock(void) {
+        PyMutex_Lock(&_cPyparsing_mutex);
+        /* anything that sees what gets set while holding the lock also has to see everything that's in it */
+        _Py_atomic_fence_release();
+    }
+    static CYTHON_INLINE void _cPyparsing_unlock(void) {
+        PyMutex_Unlock(&_cPyparsing_mutex);
+    }
+    static void _cPyparsing_start_reading(void) {
+        PyMutex_Lock(&_cPyparsing_mutex);
+        _cPyparsing_num_reading++;
+        PyMutex_Unlock(&_cPyparsing_mutex);
+    }
+    static void _cPyparsing_stop_reading(void) {
+        _cPyparsing_kept_t *kept = NULL;
+        PyMutex_Lock(&_cPyparsing_mutex);
+        if (--_cPyparsing_num_reading == 0) {
+            kept = _cPyparsing_kept;
+            _cPyparsing_kept = NULL;
+        }
+        PyMutex_Unlock(&_cPyparsing_mutex);
+        while (kept) {
+            _cPyparsing_kept_t *next = kept->next;
+            Py_DECREF(kept->obj);
+            PyMem_RawFree(kept);
+            kept = next;
+        }
+    }
+    static void _cPyparsing_keep_for_readers(PyObject *obj) {
+        _cPyparsing_kept_t *kept;
+        if (obj == Py_None) return;
+        Py_INCREF(obj);
+        kept = (_cPyparsing_kept_t *) PyMem_RawMalloc(sizeof(_cPyparsing_kept_t));
+        if (!kept) return;  /* (just never free it) */
+        kept->obj = obj;
+        PyMutex_Lock(&_cPyparsing_mutex);
+        if (_cPyparsing_num_reading) {
+            kept->next = _cPyparsing_kept;
+            _cPyparsing_kept = kept;
+            kept = NULL;
+        }
+        PyMutex_Unlock(&_cPyparsing_mutex);
+        if (kept) {
+            PyMem_RawFree(kept);
+            Py_DECREF(obj);
+        }
+    }
+    #define _cPyparsing_before_publishing() _Py_atomic_fence_release()
+    #define _cPyparsing_after_check() _Py_atomic_fence_acquire()
+    #define _cPyparsing_free_threaded 1
+    #else
+    #define _cPyparsing_lock() ((void)0)
+    #define _cPyparsing_unlock() ((void)0)
+    #define _cPyparsing_start_reading() ((void)0)
+    #define _cPyparsing_stop_reading() ((void)0)
+    #define _cPyparsing_keep_for_readers(obj) ((void)(obj))
+    #define _cPyparsing_before_publishing() ((void)0)
+    #define _cPyparsing_after_check() ((void)0)
+    #define _cPyparsing_free_threaded 0
+    #endif
+    static CYTHON_INLINE PyObject *_cPyparsing_read(PyObject *obj) {
+        Py_INCREF(obj);
+        return obj;
+    }
+    """
+    void _lock "_cPyparsing_lock"() noexcept
+    void _unlock "_cPyparsing_unlock"() noexcept
+    void _start_reading "_cPyparsing_start_reading"() noexcept
+    void _stop_reading "_cPyparsing_stop_reading"() noexcept
+    void _keep_for_readers "_cPyparsing_keep_for_readers"(object obj) noexcept
+    object _read "_cPyparsing_read"(object obj)
+    # for between setting some slots and setting the one that says that they've been set
+    void _before_publishing "_cPyparsing_before_publishing"() noexcept
+    # and for between checking the one that says that they've been set and using them
+    void _after_check "_cPyparsing_after_check"() noexcept
+    bint _free_threaded "_cPyparsing_free_threaded"
+
+cdef inline object _get_from_dict(dict items, key):
+    """Get items.get(key), when another thread could be removing it (which isn't safe with how Cython does it for a dict)."""
+    if _free_threaded:
+        return (<object>items).get(key)
+    return items.get(key)
 
 # [CPYPARSING] keep the attributes of ParseResults in C-level slots instead of in each instance's __dict__, since parsing
 #  makes and reads huge numbers of ParseResults
@@ -802,19 +913,54 @@ except ImportError:
 cdef class _ParseResultsBase(object):
     """Base class of ParseResults that holds its attributes."""
     cdef public object _ParseResults__doinit
-    cdef public object _ParseResults__name
-    cdef public object _ParseResults__parent
     cdef public object _ParseResults__asList
     cdef public object _ParseResults__modal
     cdef public object _ParseResults__toklist
-    # these are almost always empty, so they're only made once something other than the C-level parser gets them
+    # what other ParseResults contain these can set these, and those can be used by different threads if they came from the
+    #  packrat cache
+    cdef object c_name  # _ParseResults__name
+    cdef object c_parent  # _ParseResults__parent
+    # these are almost always empty, so they're only made once something other than the C-level parser gets them (which
+    #  different threads could do at the same time)
     cdef object c_tokdict  # _ParseResults__tokdict, or None if it hasn't been made
     cdef object c_accum_names  # _ParseResults__accumNames, or None if it hasn't been made
 
     @property
+    def _ParseResults__name(self):
+        _lock()
+        name = self.c_name
+        _unlock()
+        return name
+
+    @_ParseResults__name.setter
+    def _ParseResults__name(self, name):
+        _lock()
+        old_name = self.c_name  # (so that it doesn't get freed while holding the lock)
+        self.c_name = name
+        _unlock()
+
+    @property
+    def _ParseResults__parent(self):
+        _lock()
+        parent = self.c_parent
+        _unlock()
+        return parent
+
+    @_ParseResults__parent.setter
+    def _ParseResults__parent(self, parent):
+        _lock()
+        old_parent = self.c_parent
+        self.c_parent = parent
+        _unlock()
+
+    @property
     def _ParseResults__tokdict(self):
         if self.c_tokdict is None:
-            self.c_tokdict = {}
+            tokdict = {}
+            _lock()
+            if self.c_tokdict is None:
+                self.c_tokdict = tokdict
+            _unlock()
         return self.c_tokdict
 
     @_ParseResults__tokdict.setter
@@ -824,7 +970,11 @@ cdef class _ParseResultsBase(object):
     @property
     def _ParseResults__accumNames(self):
         if self.c_accum_names is None:
-            self.c_accum_names = {}
+            accum_names = {}
+            _lock()
+            if self.c_accum_names is None:
+                self.c_accum_names = accum_names
+            _unlock()
         return self.c_accum_names
 
     @_ParseResults__accumNames.setter
@@ -1563,10 +1713,12 @@ cdef _ParseResultsBase _copy_ParseResults(_ParseResultsBase toks):
     cdef _ParseResultsBase ret = _new_ParseResults(toks._ParseResults__toklist[:], toks._ParseResults__asList, toks._ParseResults__modal)
     if toks.c_tokdict:
         ret.c_tokdict = toks.c_tokdict.copy()
-    ret._ParseResults__parent = toks._ParseResults__parent
     if toks.c_accum_names:
         ret.c_accum_names = toks.c_accum_names.copy()
-    ret._ParseResults__name = toks._ParseResults__name
+    _lock()
+    ret.c_parent = toks.c_parent
+    ret.c_name = toks.c_name
+    _unlock()
     return ret
 
 cdef inline bint _has_tokens(toks) except -1:
@@ -1863,14 +2015,212 @@ cdef inline _cache_set(cache, key, value):
 
 # [CPYPARSING] for _get_ready_to_parse: a number that's incremented whenever anything that it looks at might have changed,
 #  and a dict mapping type to what _get_type_impls returned for it
-cdef unsigned long _ready_epoch = 1
+cdef Py_ssize_t _ready_epoch = 1
+cdef dict _type_impls = {}
+# the most classes to remember anything about, since a program that keeps making new ones shouldn't leak them
+cdef Py_ssize_t _MAX_CLASSES = 1000
 
 cdef enum:
     # what parsing an element does at a character that isn't in its first chars (see _load_first_chars)
     _FIRST_UNKNOWN = 0
     _FIRST_FAILS = 1
     _FIRST_EMPTY = 2
-cdef dict _type_impls = {}
+
+cdef _start_new_epoch():
+    """Make every element get ready to parse again before it's next parsed."""
+    global _ready_epoch
+    _lock()
+    _ready_epoch += 1
+    _unlock()
+
+cdef enum:
+    # whether anything relies on what's in one of the classes below
+    _WATCH_NOTHING = 0
+    _WATCH_RELIED_ON = 1
+    _WATCH_UNRELIABLE = 2  # nothing does anymore, since it changed after something did
+
+cdef int _note_change(int* watch_state) except -1:
+    """Start a new epoch if anything relied on what just changed."""
+    if watch_state[0] == _WATCH_RELIED_ON:
+        watch_state[0] = _WATCH_UNRELIABLE
+        _start_new_epoch()
+    return 0
+
+# [CPYPARSING] what the C-level parser finds out about an element can depend on what's in the list or set in one of its
+#  attributes, so ParserElement puts these in them, which notice when they're changed
+@cython.final
+@cython.auto_pickle(False)
+cdef class _WatchedList(list):
+    """A list that _can_rely_on works on."""
+    cdef int watch_state
+
+    # (so that x.exprs = y.exprs[:] works as well as x.exprs = y.exprs)
+    def __getitem__(self, index):
+        items = list.__getitem__(self, index)
+        return _WatchedList(items) if isinstance(index, slice) else items
+
+    # (what's in it could contain it)
+    def __reduce__(self):
+        return (_WatchedList, (), None, iter(self))
+
+    def __setitem__(self, index, item):
+        list.__setitem__(self, index, item)
+        _note_change(&self.watch_state)
+
+    def __delitem__(self, index):
+        list.__delitem__(self, index)
+        _note_change(&self.watch_state)
+
+    def __iadd__(self, items):
+        self.extend(items)
+        return self
+
+    def __imul__(self, times):
+        list.__imul__(self, times)
+        _note_change(&self.watch_state)
+        return self
+
+    def append(self, item):
+        list.append(self, item)
+        _note_change(&self.watch_state)
+
+    def extend(self, items):
+        try:
+            list.extend(self, items)
+        finally:
+            _note_change(&self.watch_state)
+
+    def insert(self, index, item):
+        list.insert(self, index, item)
+        _note_change(&self.watch_state)
+
+    def remove(self, item):
+        list.remove(self, item)
+        _note_change(&self.watch_state)
+
+    def pop(self, *args):
+        item = list.pop(self, *args)
+        _note_change(&self.watch_state)
+        return item
+
+    def clear(self):
+        del self[:]
+
+    def sort(self, *args, **kwargs):
+        try:
+            list.sort(self, *args, **kwargs)
+        finally:
+            _note_change(&self.watch_state)
+
+    def reverse(self):
+        list.reverse(self)
+        _note_change(&self.watch_state)
+
+@cython.final
+@cython.auto_pickle(False)
+cdef class _WatchedSet(set):
+    """A set that _can_rely_on works on."""
+    cdef int watch_state
+
+    def __reduce__(self):
+        return (_WatchedSet, (list(self),))
+
+    def __repr__(self):
+        return repr(set(self))
+
+    def __ior__(self, items):
+        set.__ior__(self, items)
+        _note_change(&self.watch_state)
+        return self
+
+    def __iand__(self, items):
+        set.__iand__(self, items)
+        _note_change(&self.watch_state)
+        return self
+
+    def __isub__(self, items):
+        set.__isub__(self, items)
+        _note_change(&self.watch_state)
+        return self
+
+    def __ixor__(self, items):
+        set.__ixor__(self, items)
+        _note_change(&self.watch_state)
+        return self
+
+    def add(self, item):
+        set.add(self, item)
+        _note_change(&self.watch_state)
+
+    def update(self, *args):
+        try:
+            set.update(self, *args)
+        finally:
+            _note_change(&self.watch_state)
+
+    def remove(self, item):
+        set.remove(self, item)
+        _note_change(&self.watch_state)
+
+    def discard(self, item):
+        set.discard(self, item)
+        _note_change(&self.watch_state)
+
+    def pop(self):
+        item = set.pop(self)
+        _note_change(&self.watch_state)
+        return item
+
+    def clear(self):
+        set.clear(self)
+        _note_change(&self.watch_state)
+
+    def difference_update(self, *args):
+        try:
+            set.difference_update(self, *args)
+        finally:
+            _note_change(&self.watch_state)
+
+    def intersection_update(self, *args):
+        set.intersection_update(self, *args)
+        _note_change(&self.watch_state)
+
+    def symmetric_difference_update(self, items):
+        set.symmetric_difference_update(self, items)
+        _note_change(&self.watch_state)
+
+cdef bint _can_rely_on(items):
+    """Whether a new epoch will start if items changes (which has to be checked before looking at what's in it)."""
+    cdef int* watch_state
+    if type(items) is _WatchedList:
+        watch_state = &(<_WatchedList>items).watch_state
+    elif type(items) is _WatchedSet:
+        watch_state = &(<_WatchedSet>items).watch_state
+    else:
+        return type(items) is str or type(items) is frozenset
+    if watch_state[0] == _WATCH_UNRELIABLE:
+        return False
+    watch_state[0] = _WATCH_RELIED_ON
+    return True
+
+cdef inline list _get_list(items):
+    """Get items as a list, without copying it if it already is one (this is faster to go through than a _WatchedList that
+    Cython doesn't know is a list, which it doesn't have to treat like one)."""
+    if type(items) is _WatchedList or type(items) is list:
+        return <list>items
+    return list(items)
+
+cdef extern from *:
+    """
+    static int _cPyparsing_generic_setattr(PyObject *obj, PyObject *name, PyObject *value) {
+        return PyObject_GenericSetAttr(obj, name, value);
+    }
+    static int _cPyparsing_generic_delattr(PyObject *obj, PyObject *name) {
+        return PyObject_GenericSetAttr(obj, name, NULL);
+    }
+    """
+    int _cPyparsing_generic_setattr(object obj, object name, object value) except -1
+    int _cPyparsing_generic_delattr(object obj, object name) except -1
 
 # [CPYPARSING] keep the attributes of ParserElement that parsing uses in C-level slots instead of in each instance's
 #  __dict__, since looking them up in Python is a large part of the time that parsing takes
@@ -1880,15 +2230,15 @@ cdef class _ParserElementBase(object):
     # (all of these are set by ParserElement.__init__, and have to be in _element_slots)
     cdef object c_parseAction
     cdef object c_failAction
-    cdef public object resultsName
-    cdef public object saveAsList
+    cdef object c_resultsName
+    cdef public object saveAsList  # (these are public since they're bools, which are never freed)
     cdef public object modalResults
     cdef object c_skipWhitespace
     cdef object c_whiteChars
     cdef object c_ignoreExprs
     cdef object c_debug
     cdef public object mayIndexError
-    cdef public object errmsg
+    cdef object c_errmsg
     cdef object c_callPreparse
     cdef public object callDuringTry
     # expr and exprs, or None for elements that don't have them
@@ -1896,14 +2246,13 @@ cdef class _ParserElementBase(object):
     cdef object c_exprs
 
     # what the C-level parser knows about this element (see _get_ready_to_parse); none of these are copied
-    cdef unsigned long ready_epoch  # what _ready_epoch was when these were set (0 if they haven't been)
+    cdef Py_ssize_t ready_epoch  # what _ready_epoch was when these were set (0 if they haven't been)
     cdef int impl  # which C-level implementation of parseImpl to use
     cdef int post_impl  # which C-level implementation of postParse to use
     cdef bint pre_impl  # whether to use the C-level implementation of preParse
     cdef bint try_impl  # and of tryParse and canParseNext
     cdef bint parse_impl  # and of _parse
     cdef object c_match  # match, for Literals and Keywords
-    cdef Py_ssize_t match_len
     cdef Py_UCS4 first_char
     cdef object re_match_method  # re_match, for Regexes and _WordRegexes, or None if _load_regex hasn't gotten it yet
     cdef bint has_groupdict  # whether the regex of a Regex has any named groups
@@ -1911,112 +2260,235 @@ cdef class _ParserElementBase(object):
     cdef bint using_expr_order  # whether an adaptive MatchFirst is being parsed
     # the characters in white_chars, if they're all ASCII (see _load_white_chars)
     cdef object white_chars
-    cdef Py_ssize_t num_white_chars
     cdef unsigned long long low_white_chars
     cdef unsigned long long high_white_chars
     # what characters this can start with (see _load_first_chars)
-    cdef unsigned long first_epoch  # what _ready_epoch was when these were set (0 if they haven't been)
-    cdef int first_state
+    cdef Py_ssize_t first_epoch  # what _ready_epoch was when these were set (0 if they haven't been)
+    cdef int first_state  # one of _FIRST_*
     cdef unsigned long long low_first_chars
     cdef unsigned long long high_first_chars
-    cdef _ParserElementBase first_elem
+    cdef object first_elem
     cdef bint first_can_change  # whether they've changed before
 
-    # changing any of these, expr, or exprs could change what _load_first_chars finds
+    # notice when what the C-level parser found out from an attribute in __dict__ might have changed
+    def __setattr__(self, name, value):
+        _cPyparsing_generic_setattr(self, name, value)
+        if self.ready_epoch != 0 and name in _ready_attrs:
+            self.ready_epoch = 0
+            _changed(self)
+
+    def __delattr__(self, name):
+        _cPyparsing_generic_delattr(self, name)
+        if self.ready_epoch != 0 and name in _ready_attrs:
+            self.ready_epoch = 0
+            _changed(self)
+
+    @property
+    def resultsName(self):
+        _lock()
+        value = self.c_resultsName
+        _unlock()
+        return value
+
+    @resultsName.setter
+    def resultsName(self, value):
+        _lock()
+        old_value = self.c_resultsName
+        self.c_resultsName = value
+        _unlock()
+        _keep_for_readers(old_value)
+
+    @property
+    def errmsg(self):
+        _lock()
+        value = self.c_errmsg
+        _unlock()
+        return value
+
+    @errmsg.setter
+    def errmsg(self, value):
+        _lock()
+        old_value = self.c_errmsg
+        self.c_errmsg = value
+        _unlock()
+        _keep_for_readers(old_value)
+
+    # changing any of the ones from here on could change what _load_first_chars finds
     @property
     def parseAction(self):
-        return self.c_parseAction
+        _lock()
+        value = self.c_parseAction
+        _unlock()
+        return value
 
     @parseAction.setter
     def parseAction(self, value):
+        _lock()
+        old_value = self.c_parseAction
         self.c_parseAction = value
+        _unlock()
+        _keep_for_readers(old_value)
         _changed(self)
 
     @property
     def failAction(self):
-        return self.c_failAction
+        _lock()
+        value = self.c_failAction
+        _unlock()
+        return value
 
     @failAction.setter
     def failAction(self, value):
+        _lock()
+        old_value = self.c_failAction
         self.c_failAction = value
+        _unlock()
+        _keep_for_readers(old_value)
         _changed(self)
 
     @property
     def skipWhitespace(self):
-        return self.c_skipWhitespace
+        _lock()
+        value = self.c_skipWhitespace
+        _unlock()
+        return value
 
     @skipWhitespace.setter
     def skipWhitespace(self, value):
+        _lock()
+        old_value = self.c_skipWhitespace
         self.c_skipWhitespace = value
+        _unlock()
+        _keep_for_readers(old_value)
         _changed(self)
 
     @property
     def whiteChars(self):
-        return self.c_whiteChars
+        _lock()
+        value = self.c_whiteChars
+        _unlock()
+        return value
 
     @whiteChars.setter
     def whiteChars(self, value):
+        _lock()
+        old_value = self.c_whiteChars
         self.c_whiteChars = value
+        _unlock()
+        _keep_for_readers(old_value)
         _changed(self)
 
     @property
     def ignoreExprs(self):
-        return self.c_ignoreExprs
+        _lock()
+        value = self.c_ignoreExprs
+        _unlock()
+        return value
 
     @ignoreExprs.setter
     def ignoreExprs(self, value):
+        _lock()
+        old_value = self.c_ignoreExprs
         self.c_ignoreExprs = value
+        _unlock()
+        _keep_for_readers(old_value)
         _changed(self)
 
     @property
     def debug(self):
-        return self.c_debug
+        _lock()
+        value = self.c_debug
+        _unlock()
+        return value
 
     @debug.setter
     def debug(self, value):
+        _lock()
+        old_value = self.c_debug
         self.c_debug = value
+        _unlock()
+        _keep_for_readers(old_value)
         _changed(self)
 
     @property
     def callPreparse(self):
-        return self.c_callPreparse
+        _lock()
+        value = self.c_callPreparse
+        _unlock()
+        return value
 
     @callPreparse.setter
     def callPreparse(self, value):
+        _lock()
+        old_value = self.c_callPreparse
         self.c_callPreparse = value
+        _unlock()
+        _keep_for_readers(old_value)
         _changed(self)
 
     # expr and exprs should only exist once they've been set
     @property
     def expr(self):
-        if self.c_expr is None and not isinstance(self, _ParseElementEnhance_cls):
-            raise AttributeError(type(self).__name__ + " object has no attribute 'expr'")
-        return self.c_expr
+        _lock()
+        expr = self.c_expr
+        _unlock()
+        if expr is None and not isinstance(self, _ParseElementEnhance_cls):
+            raise AttributeError("'" + type(self).__name__ + "' object has no attribute 'expr'")
+        return expr
 
     @expr.setter
     def expr(self, expr):
+        _lock()
+        old_expr = self.c_expr
         self.c_expr = expr
+        _unlock()
+        _keep_for_readers(old_expr)
         _changed(self)
 
     @property
     def exprs(self):
-        if self.c_exprs is None:
-            raise AttributeError(type(self).__name__ + " object has no attribute 'exprs'")
-        return self.c_exprs
+        _lock()
+        exprs = self.c_exprs
+        _unlock()
+        if exprs is None:
+            raise AttributeError("'" + type(self).__name__ + "' object has no attribute 'exprs'")
+        return exprs
 
     @exprs.setter
     def exprs(self, exprs):
+        _lock()
+        old_exprs = self.c_exprs
         self.c_exprs = exprs
+        _unlock()
+        _keep_for_readers(old_exprs)
         _changed(self)
 
+cdef object _get_errmsg(_ParserElementBase el):
+    """Get el.errmsg, even if el's class overrides it (likewise for the ones below)."""
+    errmsg = _read(el.c_errmsg)
+    return errmsg if errmsg is not None else (<object>el).errmsg
+
+cdef list _get_ignore_exprs(_ParserElementBase el):
+    """Get el.ignoreExprs."""
+    ignore_exprs = _read(el.c_ignoreExprs)
+    return _get_list(ignore_exprs if ignore_exprs is not None else (<object>el).ignoreExprs or ())
+
+cdef list _get_exprs(_ParserElementBase el):
+    """Get el.exprs."""
+    exprs = _read(el.c_exprs)
+    return _get_list(exprs if exprs is not None else (<object>el).exprs)
+
+cdef object _get_expr(_ParserElementBase el):
+    """Get el.expr."""
+    expr = _read(el.c_expr)
+    return expr if expr is not None else (<object>el).expr
+
 cdef inline _changed(_ParserElementBase elem):
-    """Note that something that _load_first_chars looks at changed. (Setting an attribute does this by itself, but
-    changing the list in one doesn't.)"""
-    global _ready_epoch
+    """Note that something that _load_first_chars looks at changed."""
     # (if it couldn't tell for elem, then it can't have for anything that would depend on elem)
     if elem.first_epoch == _ready_epoch and elem.first_state != _FIRST_UNKNOWN:
         elem.first_can_change = True
-        _ready_epoch += 1
+        _start_new_epoch()
 
 # the names of the attributes in _ParserElementBase
 _element_slots = (
@@ -2036,6 +2508,30 @@ _element_slots = (
     "expr",
     "exprs",
 )
+# the names of the attributes that aren't in _ParserElementBase that _get_ready_to_parse or _load_first_chars look at
+cdef frozenset _ready_attrs = frozenset((
+    "__class__",
+    "_parse",
+    "_skipIgnorables",
+    "adaptive_mode",
+    "adaptive_usage",
+    "canParseNext",
+    "caseless",
+    "failsLikeExpr",
+    "firstMatchChar",
+    "flags",
+    "match",
+    "matchLen",
+    "not_ender",
+    "parseImpl",
+    "postParse",
+    "preParse",
+    "pureActions",
+    "re",
+    "re_match",
+    "reString",
+    "tryParse",
+))
 
 cdef dict _get_element_attrs(elem):
     """Get all the instance attributes of the given ParserElement, including the ones in _ParserElementBase."""
@@ -2047,13 +2543,71 @@ cdef dict _get_element_attrs(elem):
             pass
     return attrs
 
-cdef object _copy_element(_ParserElementBase elem):
-    """Equivalent to what copy.copy(elem) would do if all of elem's attributes were in its __dict__."""
+cdef dict _get_base_attrs(elem):
+    """Get just the attributes in _ParserElementBase, even if elem's class overrides them."""
+    cdef dict attrs = {}
+    for name in _element_slots:
+        try:
+            attrs[name] = _ParserElementBase.__dict__[name].__get__(elem, type(elem))
+        except AttributeError:
+            pass
+    return attrs
+
+def _new_element(base_attrs, cls, *args):
+    """Make a new element with the given attributes in _ParserElementBase, for unpickling. (These can't contain the element,
+    since it doesn't exist yet, so pickling a class with its own __getstate__ or __setstate__ doesn't work in a grammar that's
+    recursive through it.)"""
+    elem = _copyreg_newobj(cls, *args)
+    for name, value in base_attrs.items():
+        _ParserElementBase.__dict__[name].__set__(elem, value)
+    return elem
+
+cdef _set_class(elem, cls):
+    """Set elem.__class__ to one of cPyparsing's own classes."""
+    elem.__class__ = cls
+    # (if the class that it had before overrides any of the attributes in _ParserElementBase, then they're in its __dict__)
+    elem_dict = elem.__dict__
+    for name in _element_slots:
+        if name in elem_dict:
+            setattr(elem, name, elem_dict.pop(name))
+
+cdef object _get_class_attr(cls, name):
+    """Get cls.name, but without binding it or turning it into an unbound method."""
+    for base in cls.__mro__:
+        # (only looking it up once, since another thread could be deleting it)
+        attr = base.__dict__.get(name, _no_attr)
+        if attr is not _no_attr:
+            return attr
+    return None
+
+cdef object _no_attr = object()
+
+# maps classes to what _get_copy_info returns for them
+cdef dict _copy_infos = {}
+
+cdef tuple _get_copy_info(cls):
+    """Get whether the given subclass of ParserElement customizes how it's copied, and a list of the names of the attributes
+    that it has in __slots__."""
+    info = _get_from_dict(_copy_infos, cls)
+    if info is None:
+        if len(_copy_infos) >= _MAX_CLASSES:
+            _copy_infos.clear()
+        custom = any(
+            _get_class_attr(cls, name) is not _get_class_attr(_ParserElement_cls, name)
+            for name in ("__new__", "__reduce__", "__reduce_ex__", "__getnewargs__", "__getstate__", "__setstate__")
+        )
+        info = _copy_infos[cls] = (custom, _copyreg_slotnames(cls))
+    return info
+
+cdef object _copy_element(_ParserElementBase elem, slot_names):
+    """Equivalent to what copy.copy(elem) would do if all of elem's attributes were in its __dict__, other than the ones
+    with the given names."""
     cdef _ParserElementBase cpy = <_ParserElementBase>_cPyparsing_tp_new_of(_ParserElementBase, type(elem), _empty_tuple)
     cpy.__dict__.update(elem.__dict__)
+    _lock()
     cpy.c_parseAction = elem.c_parseAction
     cpy.c_failAction = elem.c_failAction
-    cpy.resultsName = elem.resultsName
+    cpy.c_resultsName = elem.c_resultsName
     cpy.saveAsList = elem.saveAsList
     cpy.modalResults = elem.modalResults
     cpy.c_skipWhitespace = elem.c_skipWhitespace
@@ -2061,11 +2615,15 @@ cdef object _copy_element(_ParserElementBase elem):
     cpy.c_ignoreExprs = elem.c_ignoreExprs
     cpy.c_debug = elem.c_debug
     cpy.mayIndexError = elem.mayIndexError
-    cpy.errmsg = elem.errmsg
+    cpy.c_errmsg = elem.c_errmsg
     cpy.c_callPreparse = elem.c_callPreparse
     cpy.callDuringTry = elem.callDuringTry
     cpy.c_expr = elem.c_expr
     cpy.c_exprs = elem.c_exprs
+    _unlock()
+    for name in slot_names:
+        if hasattr(elem, name):
+            setattr(cpy, name, getattr(elem, name))
     return cpy
 
 class ParserElement(_ParserElementBase):
@@ -2133,18 +2691,18 @@ class ParserElement(_ParserElementBase):
         return ParserElement._all_parse_elements
 
     def __init__(self, savelist=False):
-        self.parseAction = list()  # [CPYPARSING] (the attributes that parsing uses are in _ParserElementBase)
+        self.parseAction = _WatchedList()  # [CPYPARSING] (the attributes that parsing uses are in _ParserElementBase)
         self.failAction = None
         # ~ self.name = "<unknown>"  # don't define self.name, let subclasses try/except upcall
         self.strRepr = None
         self.resultsName = None
         self.saveAsList = savelist
         self.skipWhitespace = True
-        self.whiteChars = set(ParserElement.DEFAULT_WHITE_CHARS)
+        self.whiteChars = _WatchedSet(ParserElement.DEFAULT_WHITE_CHARS)  # [CPYPARSING]
         self.copyDefaultWhiteChars = True
         self.mayReturnEmpty = False # used when checking for left-recursion
         self.keepTabs = False
-        self.ignoreExprs = list()
+        self.ignoreExprs = _WatchedList()  # [CPYPARSING]
         self.debug = False
         self.streamlined = False
         self.mayIndexError = True # used to optimize exception handling for subclasses that don't advance parse index
@@ -2194,17 +2752,43 @@ class ParserElement(_ParserElementBase):
 
     # [CPYPARSING] support copying and pickling the attributes in _ParserElementBase
     def __copy__(self):
-        return _copy_element(self)
+        custom, slot_names = _get_copy_info(type(self))
+        if not custom:
+            return _copy_element(self, slot_names)
+        # do what copy.copy would do without this method
+        reduced = self.__reduce_ex__(4 if PY_3 else 2)
+        if isinstance(reduced, basestring):
+            return self
+        cpy = reduced[0](*reduced[1])
+        if len(reduced) > 2 and reduced[2] is not None:
+            cpy.__setstate__(reduced[2])
+        return cpy
 
     def __reduce__(self):
-        return (_copyreg_newobj, (type(self),), self.__getstate__())
+        args = (type(self),)
+        if hasattr(self, "__getnewargs__"):
+            args += tuple(self.__getnewargs__())
+        state = self.__getstate__()
+        if any(_get_class_attr(type(self), name) is not ParserElement.__dict__[name] for name in ("__getstate__", "__setstate__")):
+            # (if they only use __dict__, then they don't know about the attributes in _ParserElementBase)
+            base_attrs = _get_base_attrs(self)
+            if isinstance(state, dict):
+                base_attrs.update((name, value) for name, value in state.items() if name in base_attrs)
+            return (_new_element, (base_attrs,) + args, state)
+        return (_copyreg_newobj, args, state)
 
     def __getstate__(self):
-        return _get_element_attrs(self)
+        attrs = _get_element_attrs(self)
+        _, slot_names = _get_copy_info(type(self))
+        if not slot_names:
+            return attrs
+        return attrs, {name: getattr(self, name) for name in slot_names if hasattr(self, name)}
 
     def __setstate__(self, state):
-        for name, value in state.items():
-            setattr(self, name, value)
+        # (what goes in __slots__ is kept apart, as copy and pickle usually would)
+        for attrs in state if isinstance(state, tuple) else (state,):
+            for name, value in (attrs or {}).items():
+                setattr(self, name, value)
 
     def setName(self, name):
         """
@@ -2270,9 +2854,6 @@ class ParserElement(_ParserElementBase):
         else:
             if hasattr(self._parse, "_originalParseMethod"):
                 self._parse = self._parse._originalParseMethod
-        # [CPYPARSING] notice that _parse changed
-        (<_ParserElementBase>self).ready_epoch = 0
-        _changed(self)
         return self
 
     def setParseAction(self, *fns, **kwargs):
@@ -2316,11 +2897,11 @@ class ParserElement(_ParserElementBase):
             date_str.parseString("1999/12/31")  # -> [1999, '/', 12, '/', 31]
         """
         if list(fns) == [None,]:
-            self.parseAction = []
+            self.parseAction = _WatchedList()  # [CPYPARSING]
         else:
             if not all(callable(fn) for fn in fns):
                 raise TypeError("parse actions must be callable")
-            self.parseAction = list(map(_trim_arity, list(fns)))
+            self.parseAction = _WatchedList(map(_trim_arity, list(fns)))  # [CPYPARSING]
             if self.pureActions:  # [CPYPARSING]
                 self.pureActions = False
             self.callDuringTry = kwargs.get("callDuringTry", False)
@@ -2363,7 +2944,6 @@ class ParserElement(_ParserElementBase):
         # [CPYPARSING]
         if self.pureActions:
             self.pureActions = False
-        _changed(self)
         self.callDuringTry = self.callDuringTry or kwargs.get("callDuringTry", False)
         return self
 
@@ -2625,7 +3205,8 @@ class ParserElement(_ParserElementBase):
     # [CPYPARSING] add _parseIncremental
     def _parseIncremental(self, instring, loc, doActions=True, callPreParse=True):
         """Version of ParserElement._parseCache that can reuse caches from common prefix/suffix parses.
-        Note that unlike _parseCache, _parseIncremental is not thread-safe."""
+        Note that unlike _parseCache, _parseIncremental is not thread-safe (it doesn't crash, but what
+        getIncrementalHighestLoc returns could be wrong)."""
         return _parse_from_python(self, instring, loc, doActions, callPreParse, _MODE_INCREMENTAL)
 
     _parse = _parseNoCache
@@ -2787,11 +3368,7 @@ class ParserElement(_ParserElementBase):
         """
         _check_methods()  # [CPYPARSING]
         ParserElement.resetCache()
-        if not self.streamlined:
-            self.streamline()
-            # ~ self.saveAsList = True
-        for e in self.ignoreExprs:
-            e.streamline()
+        _streamline_to_parse(self)  # [CPYPARSING]
         if not self.keepTabs:
             instring = instring.expandtabs()
         # [CPYPARSING] start over recording how far parsing instring gets (see getIncrementalHighestLoc)
@@ -2850,10 +3427,7 @@ class ParserElement(_ParserElementBase):
                                        lkjsfd
         """
         _check_methods()  # [CPYPARSING]
-        if not self.streamlined:
-            self.streamline()
-        for e in self.ignoreExprs:
-            e.streamline()
+        _streamline_to_parse(self)  # [CPYPARSING]
 
         if not self.keepTabs:
             instring = _ustr(instring).expandtabs()
@@ -3358,7 +3932,6 @@ class ParserElement(_ParserElementBase):
                 self.ignoreExprs.append(other)
         else:
             self.ignoreExprs.append(Suppress(other.copy()))
-        _changed(self)  # [CPYPARSING]
         return self
 
     def setDebugActions(self, startAction, successAction, exceptionAction):
@@ -3757,7 +4330,7 @@ class Literal(Token):
         except IndexError:
             warnings.warn("null string passed to Literal; use Empty() instead",
                             SyntaxWarning, stacklevel=2)
-            self.__class__ = Empty
+            _set_class(self, Empty)  # [CPYPARSING]
         self.name = '"%s"' % _ustr(self.match)
         self.errmsg = "Expected " + self.name
         self.mayReturnEmpty = False
@@ -4651,7 +5224,7 @@ class Word(Token):
             if _regex_min_width(self.reString, 0) > 0:
                 # (so that _WordRegex's _LazyRegexAttr gets it)
                 del self.re
-                self.__class__ = _WordRegex
+                _set_class(self, _WordRegex)
             else:
                 try:
                     self.re = re.compile(self.reString)
@@ -4659,7 +5232,7 @@ class Word(Token):
                     self.re = None
                 else:
                     self.re_match = self.re.match
-                    self.__class__ = _WordRegex
+                    _set_class(self, _WordRegex)  # [CPYPARSING]
 
     # # [CPYPARSING] make safe
     # @returns_excs
@@ -5592,6 +6165,8 @@ class WordEnd(_PositionToken):
 # (see _streamline_is_stable). If anything happens during a pass that could change an
 # already-memoized element (a _PendingSkip being merged, or a custom streamline
 # implementation being run), memoization is turned off for the rest of the pass.
+# (only one thread at a time can be in a pass, or while one is, start parsing, since that could use half-streamlined elements)
+_streamline_lock = RLock()
 _streamline_memo = None  # dict mapping id(elem) -> elem during a top-level streamline pass
 _streamline_disabled = False  # whether memoization has been turned off for the current pass
 _streamline_kind_cache = None  # dict mapping type -> streamline kind during a pass
@@ -5665,25 +6240,35 @@ cdef _streamline_children_in_pass(exprs):
 cdef _streamline_children(exprs):
     """Streamline each element of exprs, starting a new memoized pass if we aren't already in one."""
     global _streamline_memo, _streamline_disabled, _streamline_kind_cache
-    if _streamline_memo is not None:
-        _streamline_children_in_pass(exprs)
-        return
-    _streamline_memo = {}
-    _streamline_disabled = False
-    _streamline_kind_cache = {}
-    try:
-        _streamline_children_in_pass(exprs)
-    finally:
-        _streamline_memo = None
+    with _streamline_lock:
+        if _streamline_memo is not None:
+            _streamline_children_in_pass(exprs)
+            return
+        _streamline_memo = {}
         _streamline_disabled = False
-        _streamline_kind_cache = None
+        _streamline_kind_cache = {}
+        try:
+            _streamline_children_in_pass(exprs)
+        finally:
+            _streamline_memo = None
+            _streamline_disabled = False
+            _streamline_kind_cache = None
+
+cdef _streamline_to_parse(elem):
+    """Streamline elem if it hasn't been yet, waiting for any other thread that's streamlining anything to be done."""
+    with _streamline_lock:
+        if not elem.streamlined:
+            elem.streamline()
+        for e in elem.ignoreExprs:
+            e.streamline()
 
 cdef _disable_streamline_memo():
     """Turn off streamline memoization for the rest of the current pass (if any)."""
     global _streamline_disabled
-    if _streamline_memo is not None:
+    memo = _streamline_memo
+    if memo is not None:
         _streamline_disabled = True
-        _streamline_memo.clear()
+        memo.clear()
 
 
 class ParseExpression(ParserElement):
@@ -5695,22 +6280,23 @@ class ParseExpression(ParserElement):
         if isinstance(exprs, _generatorType):
             exprs = list(exprs)
 
+        # [CPYPARSING] use _WatchedLists
         if isinstance(exprs, basestring):
-            self.exprs = [self._literalStringClass(exprs)]
+            self.exprs = _WatchedList([self._literalStringClass(exprs)])
         elif isinstance(exprs, ParserElement):
-            self.exprs = [exprs]
+            self.exprs = _WatchedList([exprs])
         elif isinstance(exprs, Iterable):
             exprs = list(exprs)
             # if sequence of strings provided, wrap with Literal
             if any(isinstance(expr, basestring) for expr in exprs):
                 # [CPYPARSING] use map not iterator
                 exprs = map(lambda e: self._literalStringClass(e) if isinstance(e, basestring) else e, exprs)
-            self.exprs = list(exprs)
+            self.exprs = _WatchedList(exprs)
         else:
             try:
-                self.exprs = list(exprs)
+                self.exprs = _WatchedList(exprs)
             except TypeError:
-                self.exprs = [exprs]
+                self.exprs = _WatchedList([exprs])
         self.callPreparse = False
 
     # [CPYPARSING] fix append
@@ -5733,7 +6319,6 @@ class ParseExpression(ParserElement):
             self.mayIndexError |= other.mayIndexError
         else:
             self.exprs.append(other)
-            _changed(self)  # [CPYPARSING]
             self.strRepr = None
             if isinstance(self, And):
                 self.mayReturnEmpty &= other.mayReturnEmpty
@@ -5747,7 +6332,7 @@ class ParseExpression(ParserElement):
         """Extends ``leaveWhitespace`` defined in base class, and also invokes ``leaveWhitespace`` on
            all contained expressions."""
         self.skipWhitespace = False
-        self.exprs = [e.copy() for e in self.exprs]
+        self.exprs = _WatchedList([e.copy() for e in self.exprs])  # [CPYPARSING]
         for e in self.exprs:
             e.leaveWhitespace()
         return self
@@ -5791,7 +6376,7 @@ class ParseExpression(ParserElement):
                     and other.resultsName is None
                     and not other.debug):
                 # [CPYPARSING] don't copy exprs
-                self.exprs = other.exprs + [self.exprs[1]]
+                self.exprs = _WatchedList(other.exprs + [self.exprs[1]])
                 self.strRepr = None
                 # [CPYPARSING] fix saveAsList, mayReturnEmpty
                 self.saveAsList |= other.saveAsList
@@ -5808,7 +6393,7 @@ class ParseExpression(ParserElement):
                     and other.resultsName is None
                     and not other.debug):
                 # [CPYPARSING] don't copy exprs
-                self.exprs = self.exprs[:-1] + other.exprs
+                self.exprs = _WatchedList(self.exprs[:-1] + other.exprs)
                 self.strRepr = None
                 # [CPYPARSING] fix saveAsList, mayReturnEmpty
                 self.saveAsList |= other.saveAsList
@@ -5830,7 +6415,7 @@ class ParseExpression(ParserElement):
 
     def copy(self):
         ret = super(ParseExpression, self).copy()
-        ret.exprs = [e.copy() for e in self.exprs]
+        ret.exprs = _WatchedList([e.copy() for e in self.exprs])  # [CPYPARSING]
         return ret
 
     def _setResultsName(self, name, listAllMatches=False):
@@ -5904,9 +6489,8 @@ class And(ParseExpression):
                     if (isinstance(e, ParseExpression)
                             and e.exprs and isinstance(e.exprs[-1], _PendingSkip)):
                         e.exprs[-1] = e.exprs[-1] + self.exprs[i + 1]
-                        _changed(e)  # [CPYPARSING]
                         self.exprs[i + 1] = None
-                self.exprs = [e for e in self.exprs if e is not None]
+                self.exprs = _WatchedList([e for e in self.exprs if e is not None])  # [CPYPARSING]
 
         super(And, self).streamline()
         self.mayReturnEmpty = all(e.mayReturnEmpty for e in self.exprs)
@@ -6585,7 +7169,6 @@ class _MultipleMatch(ParseElementEnhance):
         if isinstance(ender, basestring):
             ender = self._literalStringClass(ender)
         self.not_ender = ~ender if ender is not None else None
-        _changed(self)  # [CPYPARSING]
         return self
 
     # # [CPYPARSING] make safe
@@ -7317,8 +7900,7 @@ def _parse_no_cache_in_python(self, instring, loc, doActions=True, callPreParse=
 #  postParse methods of the most common classes would do if they called each other from Python, but without creating or
 #  catching an exception for each of the many parses that fail, without looking up attributes and methods in Python, and
 #  without looking up or caching the parses that are faster to just do again. Anything overridden by a class or an
-#  instance that cPyparsing didn't define is still called from Python (see _get_ready_to_parse), though a method that's
-#  overridden on an instance itself has to be before that instance is first parsed.
+#  instance that cPyparsing didn't define is still called from Python (see _get_ready_to_parse).
 
 cdef enum:
     # how ParserElement._parse caches parses
@@ -7365,6 +7947,9 @@ cdef enum:
     _FAILED_FATAL = 3
     _FAILED_OTHER = 4  # any other ParseBaseException
 
+    # all of the _MODEs
+    _NUM_MODES = 4
+
     # how many elements _fails_quickly looks through to get to a token
     _MAX_QUICK_DEPTH = 20
 
@@ -7380,8 +7965,11 @@ cdef class _ParseState(object):
     """What the C-level parser needs to know during a call to it from Python, and the results of the latest parse in it."""
     cdef object instring
     cdef Py_ssize_t length
-    cdef bint readable  # whether _cPyparsing_str_char works on instring
+    # whether _cPyparsing_str_char works on instring, and there aren't any negative locs (which something written in Python
+    #  could return), which it wouldn't work on
+    cdef bint readable
     cdef int mode
+    cdef void* stack_limit  # see _cPyparsing_get_stack_limit
 
     # if the latest parse returned tokens, where it ended and who else has them
     cdef Py_ssize_t loc
@@ -7421,6 +8009,12 @@ cdef class _ParseState(object):
     cdef Py_ssize_t line_end
     cdef bint cache_successes
     cdef bint hybrid_mode
+
+    def __cinit__(self):
+        _start_reading()
+
+    def __dealloc__(self):
+        _stop_reading()
 
 cdef extern from *:
     """
@@ -7467,6 +8061,101 @@ cdef extern from *:
     PyObject* _cPyparsing_take_exception(object a, object b)
     object _cPyparsing_propagate()
 
+cdef extern from *:
+    """
+    #if defined(__GNUC__) || defined(__clang__)
+        #define _cPyparsing_get_stack_pointer() ((char *) __builtin_frame_address(0))
+    #elif defined(_MSC_VER)
+        #include <intrin.h>
+        #define _cPyparsing_get_stack_pointer() ((char *) _AddressOfReturnAddress())
+    #else
+        #define _cPyparsing_NO_STACK_LIMIT
+    #endif
+    #if defined(_WIN32)
+        #ifndef WIN32_LEAN_AND_MEAN
+            #define WIN32_LEAN_AND_MEAN
+        #endif
+        #include <windows.h>
+        #define _cPyparsing_THREAD_LOCAL __declspec(thread)
+    #elif defined(__APPLE__) || defined(__GLIBC__)
+        #include <pthread.h>
+        #define _cPyparsing_THREAD_LOCAL __thread
+        #if defined(__GLIBC__)
+            /* (only declared with _GNU_SOURCE) */
+            extern int pthread_getattr_np(pthread_t, pthread_attr_t *);
+        #endif
+    #else
+        /* (musl only knows how much of the main thread's stack is being used, rather than how big it can get) */
+        #define _cPyparsing_NO_STACK_LIMIT
+    #endif
+    #ifdef _cPyparsing_NO_STACK_LIMIT
+        #define _cPyparsing_get_stack_limit(refresh) ((void *) 0)
+        #define _cPyparsing_is_stack_used_up(limit) ((void)(limit), 0)
+    #else
+    /* how much of the stack has to be left to parse any deeper, which has to be enough for whatever that could call other
+       than more of the C-level parser (at most this many bytes, and at most this fraction of the stack) */
+    #define _cPyparsing_MAX_STACK_MARGIN (128 * 1024)
+    #define _cPyparsing_MIN_MARGINS_PER_STACK 8
+    /* get what the stack pointer of this thread can't go below, or NULL if we can't tell */
+    static void *_cPyparsing_get_stack_limit(int refresh) {
+        static _cPyparsing_THREAD_LOCAL int known = 0;
+        static _cPyparsing_THREAD_LOCAL char *start = NULL;
+        static _cPyparsing_THREAD_LOCAL char *end = NULL;
+        char *pointer = _cPyparsing_get_stack_pointer();
+        size_t margin;
+        if (!known || refresh) {
+    #if defined(_WIN32)
+            /* (this is new in Windows 8, and older Pythons don't let the headers declare it) */
+            typedef void (WINAPI *get_limits_t)(PULONG_PTR, PULONG_PTR);
+            get_limits_t get_limits = (get_limits_t) GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetCurrentThreadStackLimits");
+            ULONG_PTR low = 0, high = 0;
+            if (get_limits) get_limits(&low, &high);
+            start = (char *) low;
+            end = (char *) high;
+    #elif defined(__APPLE__)
+            end = (char *) pthread_get_stackaddr_np(pthread_self());
+            start = end - pthread_get_stacksize_np(pthread_self());
+    #else
+            pthread_attr_t attr;
+            void *address;
+            size_t size;
+            if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+                if (pthread_attr_getstack(&attr, &address, &size) == 0) {
+                    start = (char *) address;
+                    end = start + size;
+                }
+                pthread_attr_destroy(&attr);
+            }
+    #endif
+            known = 1;
+        }
+        /* (something else, such as a library for coroutines, could have switched to another stack) */
+        if (pointer < start || pointer >= end) return NULL;
+        margin = (size_t)(end - start) / _cPyparsing_MIN_MARGINS_PER_STACK;
+        if (margin > _cPyparsing_MAX_STACK_MARGIN) margin = _cPyparsing_MAX_STACK_MARGIN;
+        return (void *)(start + margin);
+    }
+    static CYTHON_INLINE int _cPyparsing_is_stack_used_up(void **limit) {
+        if (_cPyparsing_get_stack_pointer() >= (char *) *limit) return 0;
+        /* (how big the main thread's stack can get could have been raised since we last checked) */
+        *limit = _cPyparsing_get_stack_limit(1);
+        return _cPyparsing_get_stack_pointer() < (char *) *limit;
+    }
+    #endif
+    """
+    void* _cPyparsing_get_stack_limit(int refresh) noexcept
+    bint _cPyparsing_is_stack_used_up(void** limit) noexcept
+
+def _can_check_stack():
+    """Whether nesting too deeply raises an error rather than crashing, for testing."""
+    return _cPyparsing_get_stack_limit(False) is not NULL
+
+_RecursionError = RecursionError if system_version >= (3, 5) else RuntimeError
+
+cdef _raise_stack_used_up():
+    """Raise what Python raises for recursion that's too deep, since the C-level parser doesn't count as any to Python."""
+    raise _RecursionError("maximum recursion depth exceeded while parsing")
+
 _ParseElementEnhance_cls = ParseElementEnhance
 _ErrorStop_cls = And._ErrorStop
 _IndexError_cls = IndexError
@@ -7479,6 +8168,10 @@ cdef tuple _no_tokens_results = (
     (_new_ParseResults([], False, False), _new_ParseResults([], False, True)),
     (_new_ParseResults([], True, False), _new_ParseResults([], True, True)),
 )
+
+# what fail_loc is if the loc of the exception isn't an int, and what _pre_parse and _skip_ignorables return if they fail
+cdef extern from *:
+    Py_ssize_t _NO_LOC "PY_SSIZE_T_MIN"
 
 # FAILURES
 
@@ -7497,7 +8190,11 @@ cdef object _fail_with(_ParseState st, exc):
     st.fail_exc = exc
     if isinstance(exc, _ParseException_cls):
         st.fail_kind = _FAILED_PARSE_EXCEPTION
-        st.fail_loc = exc.loc
+        try:
+            st.fail_loc = exc.loc
+        except (TypeError, OverflowError):
+            # (this only matters if anything uses its loc, which is what has to raise this)
+            st.fail_loc = _NO_LOC
     elif isinstance(exc, _ParseFatalException_cls):
         st.fail_kind = _FAILED_FATAL
     elif isinstance(exc, _ParseBaseException_cls):
@@ -7521,6 +8218,12 @@ cdef object _get_failure(_ParseState st):
         return _new_ParseException(st.instring, st.fail_loc, st.fail_msg, st.fail_elem)
     return st.fail_exc
 
+cdef inline Py_ssize_t _get_fail_loc(_ParseState st) except? -1:
+    """Get the loc of how the latest parse failed, if it failed with a ParseException."""
+    if st.fail_loc == _NO_LOC:
+        return int(st.fail_exc.loc)
+    return st.fail_loc
+
 cdef inline bint _failed_nonfatally(_ParseState st):
     """Whether except (ParseException, IndexError) would catch how the latest parse failed."""
     return st.fail_kind <= _FAILED_INDEX_ERROR
@@ -7535,13 +8238,19 @@ cdef inline _before_python(_ParseState st):
         _cache_highest_loc(st)
     st.stale = True
 
+# what _call_python returns if it failed
+cdef object _call_failed = object()
+# what's used for tokens that are None, since that's what's returned if parsing failed
+cdef object _none_tokens = object()
+
 cdef object _call_python(_ParseState st, func, Py_ssize_t loc, third_arg):
-    """Get the result of func(st.instring, loc, third_arg), or None if it failed (its result can't be None)."""
+    """Get the result of func(st.instring, loc, third_arg), or _call_failed if it failed."""
     cdef PyObject* result_ptr
     cdef object loc_obj = loc
     result_ptr = _cPyparsing_call(<PyObject*>func, <PyObject*>st.instring, <PyObject*>loc_obj, <PyObject*>third_arg, NULL)
     if result_ptr is NULL:
-        return _fail_from_python(st)
+        _fail_from_python(st)
+        return _call_failed
     result = <object>result_ptr
     Py_XDECREF(result_ptr)
     return result
@@ -7551,9 +8260,7 @@ cdef object _unpack_python_result(_ParseState st, result):
     new_loc, toks = result
     st.loc = new_loc
     st.toks_state = _TOKS_FOREIGN
-    if toks is None:
-        return _no_tokens
-    return toks
+    return toks if toks is not None else _none_tokens
 
 cdef object _parse_in_python(_ParseState st, elem, Py_ssize_t loc, bint do_actions, bint call_pre_parse):
     """Call elem._parse."""
@@ -7582,23 +8289,29 @@ cdef object _parse_in_python(_ParseState st, elem, Py_ssize_t loc, bint do_actio
 cdef dict _parse_impls = {}
 cdef dict _post_impls = {}
 
-cdef object _get_class_attr(cls, name):
-    """Get cls.name, but without binding it or turning it into an unbound method."""
-    for base in cls.__mro__:
-        base_dict = base.__dict__
-        if name in base_dict:
-            return base_dict[name]
-    return None
+# the class that each _IMPL that looks at attributes in an element's __dict__ is for, and the names of those attributes
+cdef dict _impl_attrs = {
+    _IMPL_CASELESS_LITERAL: (CaselessLiteral, ("match",)),
+    _IMPL_SINGLE_CHAR: (Literal, ("match", "matchLen", "firstMatchChar")),
+    _IMPL_LITERAL: (Literal, ("match", "matchLen", "firstMatchChar")),
+    _IMPL_KEYWORD: (Keyword, ("match", "matchLen", "firstMatchChar", "caseless")),
+    _IMPL_REGEX: (Regex, ("re", "re_match", "reString", "flags")),
+    _IMPL_WORD_REGEX: (_WordRegex, ("re", "re_match", "reString")),
+}
 
 cdef object _get_type_impls(cls):
     """Get (impl, post_impl, pre_impl, try_impl, parse_impl) for elements of the given class (see
     _ParserElementBase)."""
-    # (if a class attribute has the name of an attribute in _ParserElementBase, then instances have that one in their
-    #  __dict__ instead)
+    parse_impl = _get_class_attr(cls, "_parse") is _ParserElement_cls.__dict__["_parse"]
+    # (if a class attribute has the name of an attribute in _ParserElementBase, then that's what has to be used instead)
     if any(_get_class_attr(cls, name) is not _ParserElementBase.__dict__[name] for name in _element_slots):
-        impl = _IMPL_NO_CACHE_IN_PYTHON
-    else:
-        impl = _parse_impls.get(_get_class_attr(cls, "parseImpl"), _IMPL_PYTHON)
+        return _IMPL_NO_CACHE_IN_PYTHON, _POST_PYTHON, False, False, parse_impl
+    impl = _parse_impls.get(_get_class_attr(cls, "parseImpl"), _IMPL_PYTHON)
+    # (the same goes for the other attributes)
+    if impl in _impl_attrs:
+        impl_cls, names = _impl_attrs[impl]
+        if any(_get_class_attr(cls, name) is not _get_class_attr(impl_cls, name) for name in names):
+            impl = _IMPL_PYTHON
     return (
         impl,
         _post_impls.get(_get_class_attr(cls, "postParse"), _POST_PYTHON),
@@ -7610,144 +8323,204 @@ cdef object _get_type_impls(cls):
             _get_class_attr(cls, "tryParse") is _ParserElement_methods["tryParse"]
             and _get_class_attr(cls, "canParseNext") is _ParserElement_methods["canParseNext"]
         ),
-        _get_class_attr(cls, "_parse") is _ParserElement_cls.__dict__["_parse"],
+        parse_impl,
     )
+
+cdef inline bint _is_ready(_ParserElementBase el):
+    """Whether _get_ready_to_parse has been called on el and nothing that it looked at has changed since."""
+    if el.ready_epoch != _ready_epoch:
+        return False
+    _after_check()
+    return True
 
 cdef int _get_ready_to_parse(_ParserElementBase el) except -1:
     """Set all the attributes of el that the C-level parser uses to know how to parse it."""
-    cdef int impl
+    cdef Py_ssize_t epoch = _ready_epoch
+    cdef int impl, post_impl
+    cdef bint pre_impl, try_impl, parse_impl
+    cdef bint is_multiline = False
+    cdef Py_UCS4 first_char = 0
+    c_match = None
     cls = type(el)
-    impls = _type_impls.get(cls)
+    impls = _get_from_dict(_type_impls, cls)
     if impls is None:
+        if len(_type_impls) >= _MAX_CLASSES:
+            _forget_classes()
+        _watch_class(cls)
         impls = _type_impls[cls] = _get_type_impls(cls)
-    impl, el.post_impl, el.pre_impl, el.try_impl, el.parse_impl = impls
+    impl, post_impl, pre_impl, try_impl, parse_impl = impls
     # methods can be overridden on instances too
     elem_dict = el.__dict__
     if "_parse" in elem_dict:
-        el.parse_impl = False
+        parse_impl = False
     if impl > _IMPL_PYTHON and "parseImpl" in elem_dict:
         impl = _IMPL_PYTHON
     if "postParse" in elem_dict:
-        el.post_impl = _POST_PYTHON
+        post_impl = _POST_PYTHON
     if "preParse" in elem_dict or "_skipIgnorables" in elem_dict:
-        el.pre_impl = False
+        pre_impl = False
     if "tryParse" in elem_dict or "canParseNext" in elem_dict:
-        el.try_impl = False
-    # set the attributes for impl
+        try_impl = False
+    # get the attributes for impl
     if impl == _IMPL_SINGLE_CHAR or impl == _IMPL_LITERAL or impl == _IMPL_KEYWORD:
-        match = elem_dict["match"]
-        el.match_len = _cPyparsing_str_len(match)
+        c_match = elem_dict.get("match")
         if (
-            el.match_len < 1
-            or impl == _IMPL_KEYWORD and elem_dict["caseless"]
+            _cPyparsing_str_len(c_match) < 1
+            or elem_dict.get("matchLen") != _cPyparsing_str_len(c_match)
+            or elem_dict.get("firstMatchChar") != c_match[0]
+            or impl == _IMPL_KEYWORD and elem_dict.get("caseless", True)
         ):
+            c_match = None
             impl = _IMPL_PYTHON
         else:
-            el.c_match = match
-            el.first_char = _cPyparsing_str_char(match, 0)
-    elif impl == _IMPL_REGEX or impl == _IMPL_WORD_REGEX:
-        el.re_match_method = None  # (see _load_regex)
-        el.is_multiline = impl == _IMPL_REGEX and bool(elem_dict["flags"] & re.MULTILINE)
+            first_char = _cPyparsing_str_char(c_match, 0)
+    elif impl == _IMPL_REGEX:
+        is_multiline = bool(elem_dict.get("flags", 0) & re.MULTILINE)
     elif impl == _IMPL_MATCH_FIRST:
         if (<object>el).adaptive_mode or (<object>el).adaptive_usage is not None:
             impl = _IMPL_ADAPTIVE_MATCH_FIRST
+    # (only strings can't have been changed since the last epoch)
+    white_chars = _read(el.white_chars)
+    if type(white_chars) is not str:
+        white_chars = None
+    # set everything at once, since other threads could be parsing el too
+    _lock()
     el.impl = impl
-    el.ready_epoch = _ready_epoch
+    el.post_impl = post_impl
+    el.pre_impl = pre_impl
+    el.try_impl = try_impl
+    el.parse_impl = parse_impl
+    old_match = el.c_match
+    el.c_match = c_match
+    el.first_char = first_char
+    old_re_match = el.re_match_method
+    el.re_match_method = None  # (see _load_regex)
+    el.is_multiline = is_multiline
+    old_white_chars = el.white_chars
+    el.white_chars = white_chars
+    _before_publishing()
+    el.ready_epoch = epoch
+    _unlock()
+    _keep_for_readers(old_match)
+    _keep_for_readers(old_re_match)
+    _keep_for_readers(old_white_chars)
     return 0
 
 cdef object _load_regex(_ParserElementBase el):
     """Get the regex of a Regex or _WordRegex ready to match, which compiles it if it hasn't been yet, returning its
     match method."""
-    el.has_groupdict = bool(getattr((<object>el).re, "groupindex", True))
+    cdef bint has_groupdict = bool(getattr((<object>el).re, "groupindex", True))
     re_match = (<object>el).re_match
+    _lock()
+    el.has_groupdict = has_groupdict
+    old_re_match = el.re_match_method
     el.re_match_method = re_match
+    _unlock()
+    _keep_for_readers(old_re_match)
     return re_match
 
 cdef _forget_ready():
-    """Make every element get ready to parse again before it's next parsed."""
-    global _ready_epoch
-    _ready_epoch += 1
+    """Make every element get ready to parse again before it's next parsed, without assuming that its class hasn't changed."""
     _type_impls.clear()
+    _start_new_epoch()
 
 cdef extern from *:
     """
-    /* a borrowed reference to vars(cls)[name], or NULL, maybe with an exception raised, if it isn't there */
-    static CYTHON_INLINE PyObject *_cPyparsing_get_from_class(PyObject *cls, PyObject *name) {
-    #if PY_MAJOR_VERSION >= 3 && CYTHON_COMPILING_IN_CPYTHON
-        return PyDict_GetItemWithError(((PyTypeObject *) cls)->tp_dict, name);
+    /* a number that changes whenever the class or any of the classes it inherits from does, or 0 if we can't tell */
+    static CYTHON_INLINE unsigned int _cPyparsing_get_class_version(PyObject *cls) {
+    #if !CYTHON_COMPILING_IN_CPYTHON
+        (void)cls;
+        return 0;
     #else
-        PyObject *cls_dict = PyObject_GetAttrString(cls, "__dict__");
-        PyObject *result;
-        if (cls_dict == NULL) return NULL;
-        result = PyObject_GetItem(cls_dict, name);
-        Py_DECREF(cls_dict);
-        if (result == NULL) {
-            if (PyErr_ExceptionMatches(PyExc_KeyError)) PyErr_Clear();
-            return NULL;
-        }
-        Py_DECREF(result);  /* (the class still has it) */
-        return result;
+      #if PY_VERSION_HEX < 0x030C0000
+        if (!(((PyTypeObject *) cls)->tp_flags & Py_TPFLAGS_VALID_VERSION_TAG)) return 0;
+      #endif
+        return ((PyTypeObject *) cls)->tp_version_tag;
     #endif
     }
     """
-    PyObject* _cPyparsing_get_from_class(object cls, object name) except? NULL
+    unsigned int _cPyparsing_get_class_version(object cls) noexcept
+
+@cython.final
+@cython.auto_pickle(False)
+cdef class _WatchedClass(object):
+    """What a class had for each of _c_level_methods the last time that _check_methods checked."""
+    cdef object cls
+    cdef unsigned int version
+    cdef tuple mro
+    cdef list methods
+
+cdef _WatchedClass _look_at_class(cls):
+    """Get a _WatchedClass for what cls currently has."""
+    cdef _WatchedClass watched = _WatchedClass.__new__(_WatchedClass)
+    watched.cls = cls
+    # (this has to come before everything else, and, on newer Pythons, a class has no version until something is looked up in it)
+    hasattr(cls, "_parse")
+    watched.version = _cPyparsing_get_class_version(cls)
+    watched.mro = cls.__mro__
+    cls_dict = cls.__dict__
+    watched.methods = [
+        cls_dict.get(name) for name in _c_level_methods
+        # (which _parse ParserElement has depends on what's enabled; see _get_mode)
+        if cls is not _ParserElement_cls or name != "_parse"
+    ]
+    return watched
+
+# a _WatchedClass for each class that any element that's been parsed inherits from, and the set of those classes
+cdef list _watched_classes = []
+cdef set _known_classes = set()
+
+cdef _watch_class(cls):
+    """Make _check_methods check cls and all the classes it inherits from."""
+    for base in cls.__mro__:
+        if base not in _known_classes:
+            _known_classes.add(base)
+            _watched_classes.append(_look_at_class(base))
+
+cdef _forget_classes():
+    """Stop checking the classes that _watch_class was called on, other than cPyparsing's."""
+    global _watched_classes
+    cdef list classes = []
+    cdef _WatchedClass watched
+    for watched in _watched_classes:
+        if watched.cls in _own_classes:
+            classes.append(watched)
+        else:
+            _known_classes.discard(watched.cls)
+    _lock()
+    old_classes = _watched_classes
+    _watched_classes = classes
+    _unlock()
+    _keep_for_readers(old_classes)
+    _forget_ready()
 
 cdef _check_methods():
-    """Notice if anything has replaced (e.g. wrapped) any of the methods that the C-level parser replaces."""
-    cdef PyObject* method_ptr
-    cdef Py_ssize_t i = 0
+    """Notice if anything has replaced (e.g. wrapped) any of the methods that the C-level parser replaces or looks for."""
+    cdef Py_ssize_t i, j
+    cdef unsigned int version
     cdef bint changed = False
-    # (in local variables since this is done for every parse, and looking up globals would be most of the work)
-    cdef list known_methods = _known_methods
-    cdef tuple method_names = _c_level_methods
-    for cls in _c_level_classes:
-        for name in method_names:
-            method_ptr = _cPyparsing_get_from_class(cls, name)
-            method = None if method_ptr is NULL else <object>method_ptr
-            if i == len(known_methods):
-                known_methods.append(method)
-            elif known_methods[i] is not method:
-                known_methods[i] = method
-                # (which _parse ParserElement, which is first, has depends on what's enabled; see _get_mode)
-                if i > 0:
-                    changed = True
-            i += 1
+    cdef _WatchedClass old, new
+    _lock()
+    cdef list classes = _watched_classes
+    _unlock()
+    # (this is done for every parse, so it has to be fast if nothing has changed)
+    for i in range(len(classes)):
+        old = <_WatchedClass>classes[i]
+        version = _cPyparsing_get_class_version(old.cls)
+        if version != 0 and version == old.version:
+            continue
+        new = _look_at_class(old.cls)
+        classes[i] = new
+        if new.mro is not old.mro:
+            changed = True
+        for j in range(len(new.methods)):
+            if new.methods[j] is not old.methods[j]:
+                changed = True
     if changed:
         _forget_ready()
 
-# the methods that the C-level parser replaces, and the classes that it replaces them for
+# the methods that the C-level parser replaces, and (the names of the methods that) it calls if they're overridden
 _c_level_methods = ("_parse", "parseImpl", "preParse", "_skipIgnorables", "postParse", "tryParse", "canParseNext")
-_c_level_classes = (
-    ParserElement,
-    Token,
-    Empty,
-    Literal,
-    _SingleCharLiteral,
-    CaselessLiteral,
-    Keyword,
-    Regex,
-    Word,
-    _WordRegex,
-    _PositionToken,
-    StringEnd,
-    ParseExpression,
-    And,
-    MatchFirst,
-    ParseElementEnhance,
-    FollowedBy,
-    NotAny,
-    _MultipleMatch,
-    OneOrMore,
-    ZeroOrMore,
-    Optional,
-    Forward,
-    TokenConverter,
-    Group,
-    Suppress,
-)
-# what each class in _c_level_classes had for each method in _c_level_methods, the last time that _check_methods checked
-cdef list _known_methods = []
-
 _ParserElement_methods = {name: ParserElement.__dict__[name] for name in _c_level_methods}
 _parse_impls.update({
     ParserElement.__dict__["parseImpl"]: _IMPL_EMPTY,
@@ -7777,6 +8550,11 @@ _parseCache_func = ParserElement.__dict__["_parseCache"]
 _parseIncremental_func = ParserElement.__dict__["_parseIncremental"]
 _Optional_not_matched = Optional._Optional__optionalNotMatched
 
+# (since things written in Python can call these methods without the C-level parser having gotten anything ready)
+for _cls in (_WordRegex, _SingleCharLiteral, CaselessLiteral, Keyword, StringEnd, Regex, And, MatchFirst, FollowedBy, NotAny, OneOrMore, Optional, Forward, Group, Suppress):
+    _watch_class(_cls)
+cdef frozenset _own_classes = frozenset(_known_classes)
+
 # STATE
 
 cdef inline int _get_mode():
@@ -7796,6 +8574,9 @@ cdef _ParseState _new_state(instring, Py_ssize_t loc):
     """Get the state for a call from Python that starts parsing instring at loc."""
     cdef _ParseState st = _ParseState.__new__(_ParseState)
     st.instring = instring
+    st.stack_limit = _cPyparsing_get_stack_limit(False)
+    if _cPyparsing_is_stack_used_up(&st.stack_limit):
+        _raise_stack_used_up()
     st.length = _cPyparsing_str_len(instring)
     st.readable = st.length >= 0 and loc >= 0
     if st.length < 0:
@@ -7824,7 +8605,7 @@ cdef inline object _get_from_cache(_ParseState st, lookup):
     """Get what lookup is in the cache, or None if it isn't."""
     # [CPYPARSING] direct cache.cache.get instead of cache.get
     if st.cache_dict is not None:
-        return st.cache_dict.get(lookup)
+        return _get_from_dict(st.cache_dict, lookup)
     return st.cache.cache.get(lookup)
 
 cdef inline _set_in_cache(_ParseState st, lookup, value):
@@ -7858,7 +8639,7 @@ cdef _finish(_ParseState st):
 
 cdef object _make_results(_ParseState st, _ParserElementBase el, toks):
     """Turn what parseImpl or postParse returned into ParseResults."""
-    name = el.resultsName
+    name = el.c_resultsName
     if name is None:
         if toks is _no_tokens:
             if type(el.saveAsList) is bool and type(el.modalResults) is bool:
@@ -7892,10 +8673,11 @@ cdef object _run_actions(_ParseState st, _ParserElementBase el, Py_ssize_t start
     cdef PyObject* result_ptr
     if st.toks_state == _TOKS_CACHED:
         toks = _copy_ParseResults(toks)
-    st.toks_state = _TOKS_FOREIGN
     _before_python(st)
     cdef object start_loc_obj = start_loc
-    for fn in el.c_parseAction:
+    for fn in _get_list(el.c_parseAction):
+        # (any of the actions could keep what they're given)
+        st.toks_state = _TOKS_FOREIGN
         result_ptr = _cPyparsing_call(<PyObject*>fn, <PyObject*>st.instring, <PyObject*>start_loc_obj, <PyObject*>toks, NULL)
         if result_ptr is NULL:
             _fail_from_python(st)
@@ -7907,14 +8689,14 @@ cdef object _run_actions(_ParseState st, _ParserElementBase el, Py_ssize_t start
         result = <object>result_ptr
         Py_XDECREF(result_ptr)
         if result is not None and result is not toks:
-            if el.resultsName is None and not isinstance(result, (_ParseResultsBase, list, _generatorType)):
+            if el.c_resultsName is None and not isinstance(result, (_ParseResultsBase, list, _generatorType)):
                 toks = _new_ParseResults([result], False, el.modalResults)
                 st.toks_state = _TOKS_OWNED
             else:
                 st.toks_state = _TOKS_FOREIGN if isinstance(result, _ParseResultsBase) else _TOKS_OWNED
                 toks = _ParseResults_cls(
                     result,
-                    el.resultsName,
+                    el.c_resultsName,
                     asList=el.saveAsList and isinstance(result, (_ParseResultsBase, list)),
                     modal=el.modalResults,
                 )
@@ -7923,35 +8705,41 @@ cdef object _run_actions(_ParseState st, _ParserElementBase el, Py_ssize_t start
 
 # PREPARSE
 
-cdef int _load_white_chars(_ParserElementBase el) except -1:
-    """Turn el.c_whiteChars into bits, for the ones that are all single ASCII characters."""
+cdef bint _load_white_chars(_ParserElementBase el) except -1:
+    """Turn el.c_whiteChars into bits, returning whether that worked, which it does if they're all ASCII, and can't change
+    without a new epoch starting."""
     cdef long c  # (Cython would do arithmetic on a Py_UCS4 with Python strs)
+    cdef unsigned long long low = 0
+    cdef unsigned long long high = 0
     white_chars = el.c_whiteChars
-    el.white_chars = None
-    el.low_white_chars = 0
-    el.high_white_chars = 0
+    if not _can_rely_on(white_chars):
+        return False
     for char in white_chars:
         if _cPyparsing_str_len(char) != 1:
-            return 0
+            return False
         c = <long>_cPyparsing_str_char(char, 0)
         if c < 64:
-            el.low_white_chars |= (<unsigned long long>1) << c
+            low |= (<unsigned long long>1) << c
         elif c < 128:
-            el.high_white_chars |= (<unsigned long long>1) << (c - 64)
+            high |= (<unsigned long long>1) << (c - 64)
         else:
-            return 0
-    el.num_white_chars = len(white_chars)
+            return False
+    _lock()
+    old_white_chars = el.white_chars
+    el.low_white_chars = low
+    el.high_white_chars = high
+    _before_publishing()
     el.white_chars = white_chars
-    return 0
+    _unlock()
+    _keep_for_readers(old_white_chars)
+    return True
 
-cdef inline Py_ssize_t _skip_white_chars(_ParseState st, _ParserElementBase el, Py_ssize_t loc) except -1:
+cdef inline Py_ssize_t _skip_white_chars(_ParseState st, _ParserElementBase el, Py_ssize_t loc) except? -1:
     """Get where the first character at or after loc that isn't in el.c_whiteChars is."""
     cdef long c
-    # (checking the length too, in case it's a set that was changed)
-    if el.c_whiteChars is not el.white_chars or len(el.c_whiteChars) != el.num_white_chars:
-        _load_white_chars(el)
-        if el.white_chars is None:
-            return _skip_whitespace(st.instring, loc, el.c_whiteChars)
+    if el.c_whiteChars is not el.white_chars and not _load_white_chars(el):
+        return _skip_whitespace(st.instring, loc, el.c_whiteChars)
+    _after_check()
     while loc < st.length:
         c = <long>_cPyparsing_str_char(st.instring, loc)
         if c < 64:
@@ -7962,44 +8750,45 @@ cdef inline Py_ssize_t _skip_white_chars(_ParseState st, _ParserElementBase el, 
         loc += 1
     return loc
 
-cdef Py_ssize_t _pre_parse(_ParseState st, _ParserElementBase el, Py_ssize_t loc) except -2:
-    """Get what el.preParse(st.instring, loc) would return, or -1 if it failed."""
-    if el.pre_impl and st.readable and not el.c_ignoreExprs:
-        if el.c_skipWhitespace:
-            return _skip_white_chars(st, el, loc)
-        return loc
+cdef Py_ssize_t _pre_parse_in_python(_ParseState st, _ParserElementBase el, Py_ssize_t loc) except? -1:
+    """Get what el.preParse(st.instring, loc) returns, or _NO_LOC if it failed."""
     _before_python(st)
     try:
-        return (<object>el).preParse(st.instring, loc)
+        loc = (<object>el).preParse(st.instring, loc)
     except (_ParseBaseException_cls, _IndexError_cls) as exc:
         _fail_with(st, exc)
-        return -1
+        return _NO_LOC
+    if loc < 0:
+        st.readable = False
+    return loc
 
 # PARSEIMPL
 
 cdef Py_ssize_t _match_token(_ParseState st, _ParserElementBase el, Py_ssize_t loc) except -2:
     """Get where the token that el matches at loc ends, or -1 if it doesn't match there."""
-    cdef Py_ssize_t i, end
+    cdef Py_ssize_t i, end, match_len
     cdef int impl = el.impl
     if st.stale and st.mode == _MODE_INCREMENTAL:
         _reload(st)
     if impl == _IMPL_SINGLE_CHAR:
         # (an IndexError would mean failing at the end of the string)
         if loc >= st.length:
-            _fail(st, st.length, el.errmsg, el)
+            _fail(st, st.length, el.c_errmsg, el)
             return -1
         if _cPyparsing_str_char(st.instring, loc) == el.first_char:
             return loc + 1
     elif impl == _IMPL_LITERAL or impl == _IMPL_KEYWORD:
         if loc >= st.length:
-            _fail(st, st.length, el.errmsg, el)
+            _fail(st, st.length, el.c_errmsg, el)
             return -1
-        end = loc + el.match_len
+        match = _read(el.c_match)
+        match_len = _cPyparsing_str_len(match)
+        end = loc + match_len
         if _cPyparsing_str_char(st.instring, loc) == el.first_char and end <= st.length:
             i = 1
-            while i < el.match_len and _cPyparsing_str_char(st.instring, loc + i) == _cPyparsing_str_char(el.c_match, i):
+            while i < match_len and _cPyparsing_str_char(st.instring, loc + i) == _cPyparsing_str_char(match, i):
                 i += 1
-            if i == el.match_len and (
+            if i == match_len and (
                 impl == _IMPL_LITERAL
                 or (
                     (end >= st.length or st.instring[end] not in (<object>el).identChars)
@@ -8034,7 +8823,7 @@ cdef Py_ssize_t _match_token(_ParseState st, _ParserElementBase el, Py_ssize_t l
     elif impl == _IMPL_STRING_END:
         if loc >= st.length:
             return loc + 1 if loc == st.length else loc
-    _fail(st, loc, el.errmsg, el)
+    _fail(st, loc, el.c_errmsg, el)
     return -1
 
 cdef object _parse_token(_ParseState st, _ParserElementBase el, Py_ssize_t loc, bint do_actions):
@@ -8055,20 +8844,12 @@ cdef object _parse_token(_ParseState st, _ParserElementBase el, Py_ssize_t loc, 
         return toks
     if impl == _IMPL_WORD_REGEX:
         return st.match.group()
-    return el.c_match
-
-cdef object _get_exprs(_ParserElementBase el):
-    """Get el.exprs."""
-    return el.c_exprs if el.c_exprs is not None else (<object>el).exprs
-
-cdef object _get_expr(_ParserElementBase el):
-    """Get el.expr."""
-    return el.c_expr if el.c_expr is not None else (<object>el).expr
+    return _read(el.c_match)
 
 cdef object _add_to_results(_ParseState st, int* results_state, results, toks):
     """Get results with toks added to the end, where results_state is who else might have results, and st.toks_state is
     who else might have toks."""
-    if not _has_tokens(toks):
+    if not _has_tokens(toks if toks is not _none_tokens else None):
         return results
     if (
         type(results) is _ParseResults_cls
@@ -8076,11 +8857,13 @@ cdef object _add_to_results(_ParseState st, int* results_state, results, toks):
         and not (<_ParseResultsBase>results)._ParseResults__toklist
         and not (<_ParseResultsBase>results).c_tokdict
         and not (<_ParseResultsBase>results).c_accum_names
-        and (<_ParseResultsBase>results)._ParseResults__name is None
-        and (<_ParseResultsBase>results)._ParseResults__parent is None
+        and (<_ParseResultsBase>results).c_name is None
+        and (<_ParseResultsBase>results).c_parent is None
         and not (<_ParseResultsBase>toks).c_tokdict
-        and (<_ParseResultsBase>toks)._ParseResults__name is None
-        and (<_ParseResultsBase>toks)._ParseResults__parent is None
+        and (<_ParseResultsBase>toks).c_name is None
+        and (<_ParseResultsBase>toks).c_parent is None
+        # (if an action could have kept either of them, then it has to be able to tell which one was changed)
+        and results_state[0] != _TOKS_FOREIGN
         and st.toks_state != _TOKS_FOREIGN
     ):
         results_state[0] = st.toks_state
@@ -8095,7 +8878,7 @@ cdef object _parse_and(_ParseState st, _ParserElementBase el, Py_ssize_t loc, bi
     cdef Py_ssize_t i = 1
     cdef int results_state
     cdef bint error_stop = False
-    exprs = _get_exprs(el)
+    cdef list exprs = _get_exprs(el)
     if not exprs:
         return _fail_with(st, IndexError("list index out of range"))
     # pass False for call_pre_parse for the first element, since we already
@@ -8114,7 +8897,7 @@ cdef object _parse_and(_ParseState st, _ParserElementBase el, Py_ssize_t loc, bi
         if toks is None:
             if error_stop:
                 if st.fail_kind == _FAILED_INDEX_ERROR:
-                    _fail_with(st, ParseSyntaxException(st.instring, st.length, el.errmsg, el))
+                    _fail_with(st, ParseSyntaxException(st.instring, st.length, _get_errmsg(el), el))
                 elif not (st.fail_kind == _FAILED_FATAL and isinstance(st.fail_exc, ParseSyntaxException)):
                     _fail_with(st, ParseSyntaxException._from_exception(_get_failure(st)))
             return None
@@ -8128,7 +8911,7 @@ cdef object _parse_match_first(_ParseState st, _ParserElementBase el, Py_ssize_t
     cdef Py_ssize_t max_loc = -1
     max_exc = None
     max_elem = None
-    exprs = _get_exprs(el)
+    cdef list exprs = _get_exprs(el)
     while i < len(exprs):
         e = exprs[i]
         i += 1
@@ -8136,8 +8919,8 @@ cdef object _parse_match_first(_ParseState st, _ParserElementBase el, Py_ssize_t
         if toks is not None:
             return toks
         if st.fail_kind <= _FAILED_PARSE_EXCEPTION:
-            if st.fail_loc > max_loc:
-                max_loc = st.fail_loc
+            if _get_fail_loc(st) > max_loc:
+                max_loc = _get_fail_loc(st)
                 max_exc = st.fail_exc
                 max_elem = st.fail_elem
         elif st.fail_kind == _FAILED_INDEX_ERROR:
@@ -8149,6 +8932,14 @@ cdef object _parse_match_first(_ParseState st, _ParserElementBase el, Py_ssize_t
             return None
     return _fail_with_furthest(st, el, loc, max_loc, max_exc, max_elem)
 
+cdef _swap_with_next(items, Py_ssize_t i):
+    """Swap items[i] and items[i + 1] all at once, since if other threads were swapping them too, one could get lost."""
+    _lock()
+    try:
+        items[i], items[i + 1] = items[i + 1], items[i]
+    finally:
+        _unlock()
+
 cdef object _parse_adaptive_match_first(_ParseState st, _ParserElementBase el, Py_ssize_t loc, bint do_actions):
     """Do MatchFirst.parseImpl when it's in adaptive mode (or has been)."""
     cdef Py_ssize_t i, ind
@@ -8157,7 +8948,7 @@ cdef object _parse_adaptive_match_first(_ParseState st, _ParserElementBase el, P
     max_exc = None
     max_elem = None
     elem = <object>el
-    exprs = _get_exprs(el)
+    cdef list exprs = _get_exprs(el)
     adaptive_mode = elem.adaptive_mode
     expr_order = elem.expr_order
     adaptive_usage = elem.adaptive_usage
@@ -8167,7 +8958,9 @@ cdef object _parse_adaptive_match_first(_ParseState st, _ParserElementBase el, P
         elif len(expr_order) < len(exprs):
             expr_order += list(range(len(expr_order), len(exprs)))
         if adaptive_usage is None:
-            elem.adaptive_usage = adaptive_usage = [0] * len(exprs)
+            adaptive_usage = [0] * len(exprs)
+            # (without making it have to get ready again)
+            _cPyparsing_generic_setattr(elem, "adaptive_usage", adaptive_usage)
     else:
         expr_order = range(len(exprs))
     if adaptive_usage is not None and len(adaptive_usage) < len(exprs):
@@ -8200,11 +8993,11 @@ cdef object _parse_adaptive_match_first(_ParseState st, _ParserElementBase el, P
                         )
                         and usage > adaptive_usage[expr_order[i - 2]]
                     ):
-                        expr_order[i - 2], expr_order[i - 1] = expr_order[i - 1], expr_order[i - 2]
+                        _swap_with_next(expr_order, i - 2)
                 return toks
             if st.fail_kind <= _FAILED_PARSE_EXCEPTION:
-                if st.fail_loc > max_loc:
-                    max_loc = st.fail_loc
+                if _get_fail_loc(st) > max_loc:
+                    max_loc = _get_fail_loc(st)
                     max_exc = st.fail_exc
                     max_elem = st.fail_elem
             elif st.fail_kind == _FAILED_INDEX_ERROR:
@@ -8223,15 +9016,15 @@ cdef object _fail_with_furthest(_ParseState st, _ParserElementBase el, Py_ssize_
     if max_loc < 0:
         return _fail(st, loc, "no defined alternatives to match", el)
     if max_exc is not None:
-        max_exc.msg = el.errmsg
+        max_exc.msg = _get_errmsg(el)
         return _fail_with(st, max_exc)
-    return _fail(st, max_loc, el.errmsg, max_elem)
+    return _fail(st, max_loc, _get_errmsg(el), max_elem)
 
 cdef object _parse_enhance(_ParseState st, _ParserElementBase el, Py_ssize_t loc, bint do_actions):
     """Do ParseElementEnhance.parseImpl."""
     expr = _get_expr(el)
     if expr is None:
-        return _fail_with(st, _new_ParseException("", loc, el.errmsg, el))
+        return _fail_with(st, _new_ParseException("", loc, _get_errmsg(el), el))
     return _parse_elem(st, expr, loc, do_actions, False)
 
 cdef object _parse_followed_by(_ParseState st, _ParserElementBase el, Py_ssize_t loc, bint do_actions):
@@ -8241,13 +9034,15 @@ cdef object _parse_followed_by(_ParseState st, _ParserElementBase el, Py_ssize_t
     if toks is None:
         return None
     st.loc = loc
-    if type(toks) is _ParseResults_cls:
+    if type(toks) is _ParseResults_cls and st.toks_state != _TOKS_FOREIGN:
         if st.toks_state == _TOKS_CACHED and not (<_ParseResultsBase>toks)._ParseResults__toklist:
             return toks
         if not (<_ParseResultsBase>toks).c_tokdict:
             ret = _new_ParseResults([], (<_ParseResultsBase>toks)._ParseResults__asList, (<_ParseResultsBase>toks)._ParseResults__modal)
-            ret._ParseResults__name = (<_ParseResultsBase>toks)._ParseResults__name
-            ret._ParseResults__parent = (<_ParseResultsBase>toks)._ParseResults__parent
+            _lock()
+            ret.c_name = (<_ParseResultsBase>toks).c_name
+            ret.c_parent = (<_ParseResultsBase>toks).c_parent
+            _unlock()
             if (<_ParseResultsBase>toks).c_accum_names:
                 ret.c_accum_names = (<_ParseResultsBase>toks).c_accum_names.copy()
             st.toks_state = _TOKS_OWNED
@@ -8255,6 +9050,8 @@ cdef object _parse_followed_by(_ParseState st, _ParserElementBase el, Py_ssize_t
     if st.toks_state == _TOKS_CACHED:
         toks = _copy_ParseResults(toks)
         st.toks_state = _TOKS_OWNED
+    if toks is _none_tokens:
+        toks = None
     del toks[:]
     return toks
 
@@ -8263,13 +9060,13 @@ cdef bint _can_parse_next(_ParseState st, elem, Py_ssize_t loc) except -1:
     cdef _ParserElementBase el
     if isinstance(elem, _ParserElementBase):
         el = elem
-        if el.ready_epoch != _ready_epoch:
+        if not _is_ready(el):
             _get_ready_to_parse(el)
         if el.try_impl:
             if _parse_elem(st, el, loc, False, True) is not None:
                 return True
             if st.fail_kind == _FAILED_FATAL:
-                _fail(st, loc, el.errmsg, el)
+                _fail(st, loc, _get_errmsg(el), el)
             return False
     _before_python(st)
     try:
@@ -8282,7 +9079,7 @@ cdef bint _can_parse_next(_ParseState st, elem, Py_ssize_t loc) except -1:
 cdef object _parse_not_any(_ParseState st, _ParserElementBase el, Py_ssize_t loc, bint do_actions):
     """Do NotAny.parseImpl."""
     if _can_parse_next(st, _get_expr(el), loc):
-        return _fail(st, loc, el.errmsg, el)
+        return _fail(st, loc, _get_errmsg(el), el)
     if not _failed_nonfatally(st):
         return None
     st.loc = loc
@@ -8292,6 +9089,7 @@ cdef object _parse_multiple(_ParseState st, _ParserElementBase el, Py_ssize_t lo
     """Do _MultipleMatch.parseImpl."""
     cdef int results_state
     cdef Py_ssize_t next_loc
+    cdef bint ignores = bool(_get_ignore_exprs(el))
     expr = _get_expr(el)
     not_ender = (<object>el).not_ender
     # must be at least one (but first see if we are the stopOn sentinel;
@@ -8307,9 +9105,9 @@ cdef object _parse_multiple(_ParseState st, _ParserElementBase el, Py_ssize_t lo
         if not_ender is not None and not _can_parse_next(st, not_ender, loc):
             break
         next_loc = loc
-        if el.c_ignoreExprs:
+        if ignores:
             next_loc = _skip_ignorables(st, el, loc)
-            if next_loc < 0:
+            if next_loc == _NO_LOC:
                 break
         toks = _parse_elem(st, expr, next_loc, do_actions, True)
         if toks is None:
@@ -8321,14 +9119,14 @@ cdef object _parse_multiple(_ParseState st, _ParserElementBase el, Py_ssize_t lo
     st.toks_state = results_state
     return results
 
-cdef Py_ssize_t _skip_ignorables(_ParseState st, _ParserElementBase el, Py_ssize_t loc) except -2:
-    """Get what el._skipIgnorables(st.instring, loc) would return, or -1 if it failed."""
+cdef Py_ssize_t _skip_ignorables(_ParseState st, _ParserElementBase el, Py_ssize_t loc) except? -1:
+    """Get what el._skipIgnorables(st.instring, loc) would return, or _NO_LOC if it failed."""
     _before_python(st)
     try:
         return (<object>el)._skipIgnorables(st.instring, loc)
     except (_ParseBaseException_cls, _IndexError_cls) as exc:
         _fail_with(st, exc)
-        return -1
+        return _NO_LOC
 
 cdef object _parse_optional(_ParseState st, _ParserElementBase el, Py_ssize_t loc, bint do_actions):
     """Do Optional.parseImpl."""
@@ -8360,7 +9158,7 @@ cdef object _parse_impl_in_python(_ParseState st, _ParserElementBase el, Py_ssiz
     """Do el.parseImpl by calling it from Python."""
     _before_python(st)
     result = _call_python(st, (<object>el).parseImpl, loc, True if do_actions else False)
-    if result is None:
+    if result is _call_failed:
         return None
     return _unpack_python_result(st, result)
 
@@ -8397,8 +9195,16 @@ cdef object _parse_no_cache_from_c(_ParseState st, _ParserElementBase el, Py_ssi
         return _fail_with(st, exc)
     return _unpack_python_result(st, result)
 
-# the functions that parse an element in each _MODE, called through this for the same reason as with _impl_functions
-cdef object (*_mode_functions[4])(_ParseState, _ParserElementBase, Py_ssize_t, bint, bint)
+# the rest of what _parse_no_cache calls, called through these for the same reason as with _impl_functions
+cdef Py_ssize_t (*_pre_parse_function)(_ParseState, _ParserElementBase, Py_ssize_t) except? -1
+cdef object (*_make_results_function)(_ParseState, _ParserElementBase, object)
+cdef object (*_run_actions_function)(_ParseState, _ParserElementBase, Py_ssize_t, object)
+_pre_parse_function = _pre_parse_in_python
+_make_results_function = _make_results
+_run_actions_function = _run_actions
+
+# the functions that parse an element in each _MODE, likewise
+cdef object (*_mode_functions[_NUM_MODES])(_ParseState, _ParserElementBase, Py_ssize_t, bint, bint)
 
 cdef object _parse_no_cache(_ParseState st, _ParserElementBase el, Py_ssize_t loc, bint do_actions, bint call_pre_parse):
     """Do what _parseNoCache does. Returns ParseResults, with where they ended in st.loc and who else might have them in
@@ -8408,15 +9214,21 @@ cdef object _parse_no_cache(_ParseState st, _ParserElementBase el, Py_ssize_t lo
         return _mode_functions[<int>_MODE_PYTHON](st, el, loc, do_actions, call_pre_parse)
 
     if call_pre_parse and el.c_callPreparse:
-        loc = _pre_parse(st, el, loc)
-        if loc < 0:
-            return None
+        if el.pre_impl and st.readable and _is_empty(el.c_ignoreExprs):
+            if el.c_skipWhitespace:
+                loc = _skip_white_chars(st, el, loc)
+        else:
+            loc = _pre_parse_function(st, el, loc)
+            if loc == _NO_LOC:
+                return None
     toks = _parse_impl(st, el.impl, el, loc, do_actions)
     if toks is None:
         if st.fail_kind == _FAILED_INDEX_ERROR and (el.mayIndexError or loc >= st.length):
-            _fail(st, st.length, el.errmsg, el)
+            _fail(st, st.length, el.c_errmsg, el)
         return None
 
+    if toks is _none_tokens:
+        toks = None
     if el.post_impl == _POST_SUPPRESS:
         toks = _no_tokens
     elif el.post_impl != _POST_NONE:
@@ -8429,14 +9241,14 @@ cdef object _parse_no_cache(_ParseState st, _ParserElementBase el, Py_ssize_t lo
             end_loc = st.loc
             _before_python(st)
             toks = _call_python(st, (<object>el).postParse, end_loc, toks if toks is not _no_tokens else [])
-            if toks is None:
+            if toks is _call_failed:
                 return None
             st.loc = end_loc
             st.toks_state = _TOKS_FOREIGN
 
-    toks = _make_results(st, el, toks)
+    toks = _make_results_function(st, el, toks)
     if not _is_empty(el.c_parseAction) and (do_actions or el.callDuringTry):
-        return _run_actions(st, el, loc, toks)
+        return _run_actions_function(st, el, loc, toks)
     return toks
 
 cdef object _make_lookup(_ParseState st, _ParserElementBase el, Py_ssize_t loc, bint do_actions, bint call_pre_parse):
@@ -8473,7 +9285,7 @@ cdef inline _parsed_without_caching(_ParseState st, _ParserElementBase el, Py_ss
 
 cdef inline bint _is_empty(items):
     """Whether items (which is usually a list) is falsey."""
-    if type(items) is list:
+    if type(items) is _WatchedList or type(items) is list:
         return PyList_GET_SIZE(items) == 0
     return not items
 
@@ -8488,7 +9300,7 @@ cdef bint _fails_quickly(_ParseState st, _ParserElementBase el, Py_ssize_t loc, 
     cdef Py_ssize_t start_loc
     cdef int depth = 0
     while depth < _MAX_QUICK_DEPTH:
-        if el.ready_epoch != _ready_epoch:
+        if not _is_ready(el):
             _get_ready_to_parse(el)
         # (parse actions only matter if parsing succeeds)
         if not el.parse_impl or el.c_debug is not False or el.c_failAction is not None or not el.pre_impl or not _is_empty(el.c_ignoreExprs):
@@ -8517,154 +9329,192 @@ cdef bint _fails_quickly(_ParseState st, _ParserElementBase el, Py_ssize_t loc, 
         depth += 1
     return False
 
-cdef inline bint _is_pure(_ParserElementBase el):
+cdef bint _is_pure(_ParserElementBase el) except -1:
     """Whether succeeding at parsing el won't call anything from Python that could do anything."""
-    return (_is_empty(el.c_parseAction) or (<object>el).pureActions) and el.post_impl != _POST_PYTHON
+    if el.post_impl == _POST_PYTHON:
+        return False
+    return _is_empty(el.c_parseAction) and _can_rely_on(el.c_parseAction) or bool((<object>el).pureActions)
 
-cdef int _load_first_chars(_ParserElementBase el) except -1:
+cdef struct _FirstChars:
+    # what _load_first_chars has found so far for an element
+    int state
+    unsigned long long low_chars
+    unsigned long long high_chars
+    PyObject* elem  # (the element itself, for noticing that it contains itself)
+    _FirstChars* outer  # the same for what _load_first_chars is being called for that contains it, or NULL
+
+cdef int _load_first_chars(_ParserElementBase el, _FirstChars* outer) except -1:
     """Find out which ASCII characters parsing el has to be tried at. At any other ASCII character (that's where parsing
     el starts, after any whitespace that it skips), if first_state is _FIRST_FAILS, parsing el fails there, with the
     errmsg of first_elem (or of el, if that's None), or, if it's _FIRST_EMPTY, parsing el matches nothing, and in both
     cases, parsing el doesn't get any further or call anything from Python that could notice whether it did."""
-    cdef _ParserElementBase sub
+    cdef Py_ssize_t epoch = _ready_epoch
+    cdef _FirstChars first
+    cdef void* stack_limit = _cPyparsing_get_stack_limit(False)
+    if _cPyparsing_is_stack_used_up(&stack_limit):
+        _raise_stack_used_up()
+    if not _is_ready(el):
+        _get_ready_to_parse(el)
+    first.state = _FIRST_UNKNOWN
+    first.low_chars = 0
+    first.high_chars = 0
+    first.elem = <PyObject*>el
+    first.outer = outer
+    first_elem = None
+    # (starting over for every element each time that something changes would take longer than it saves if it kept changing)
+    if not el.first_can_change:
+        first_elem = _find_first_chars(el, &first)
+    if first.state == _FIRST_UNKNOWN:
+        # (so that nothing else that's looking at them while they're being set thinks that el can't start with something)
+        first.low_chars = first.high_chars = ~<unsigned long long>0
+    # set everything at once, since other threads could be parsing el too
+    _lock()
+    old_first_elem = el.first_elem
+    el.first_elem = first_elem
+    el.first_state = first.state
+    el.low_first_chars = first.low_chars
+    el.high_first_chars = first.high_chars
+    _before_publishing()
+    el.first_epoch = epoch
+    _unlock()
+    _keep_for_readers(old_first_elem)
+    return 0
+
+cdef int _add_first_chars(_FirstChars* first, _ParserElementBase sub) except -1:
+    """Add the first chars of sub, which is in the element that first is for, to first, returning the first_state of sub."""
+    cdef _FirstChars* outer = first
+    while outer is not NULL:
+        if outer.elem is <PyObject*>sub:
+            return _FIRST_UNKNOWN
+        outer = outer.outer
+    if sub.first_epoch != _ready_epoch:
+        _load_first_chars(sub, first)
+    _after_check()
+    first.low_chars |= sub.low_first_chars
+    first.high_chars |= sub.high_first_chars
+    return sub.first_state
+
+cdef object _find_first_chars(_ParserElementBase el, _FirstChars* first):
+    """Do what _load_first_chars does for el, setting first, and returning first_elem."""
     cdef _RegexScanner scan
     cdef Py_ssize_t min_width = 0
-    cdef int impl
+    cdef int impl = el.impl
+    cdef int state
     cdef int c
-    if el.ready_epoch != _ready_epoch:
-        _get_ready_to_parse(el)
-    el.first_epoch = _ready_epoch
-    el.first_state = _FIRST_UNKNOWN  # (also while el is what this is being called for)
-    el.first_elem = None
-    el.low_first_chars = 0
-    el.high_first_chars = 0
-    impl = el.impl
-    # (starting over for every element each time that something changes would take longer than it saves if it kept changing)
-    if el.first_can_change:
-        return 0
-    if not el.parse_impl or el.c_debug or el.c_failAction or not el.pre_impl or el.c_ignoreExprs:
-        return 0
+    cdef bint matches_empty
+    cdef list exprs
+    if not el.parse_impl or el.c_debug or el.c_failAction or not el.pre_impl or not _is_empty(el.c_ignoreExprs) or not _can_rely_on(el.c_ignoreExprs):
+        return None
 
     # whitespace could be skipped here even if it isn't by what el is in
     if el.c_skipWhitespace:
-        if el.c_whiteChars is not el.white_chars or len(el.c_whiteChars) != el.num_white_chars:
-            _load_white_chars(el)
-        if el.white_chars is None:
-            return 0
-        el.low_first_chars = el.low_white_chars
-        el.high_first_chars = el.high_white_chars
+        if el.c_whiteChars is not el.white_chars and not _load_white_chars(el):
+            return None
+        first.low_chars = el.low_white_chars
+        first.high_chars = el.high_white_chars
 
     if impl == _IMPL_SINGLE_CHAR or impl == _IMPL_LITERAL or impl == _IMPL_KEYWORD:
         if <long>el.first_char < 64:
-            el.low_first_chars |= (<unsigned long long>1) << <long>el.first_char
+            first.low_chars |= (<unsigned long long>1) << <long>el.first_char
         elif <long>el.first_char < 128:
-            el.high_first_chars |= (<unsigned long long>1) << (<long>el.first_char - 64)
-        el.first_state = _FIRST_FAILS
+            first.high_chars |= (<unsigned long long>1) << (<long>el.first_char - 64)
+        first.state = _FIRST_FAILS
     elif impl == _IMPL_CASELESS_LITERAL:
         match = (<object>el).match
         for c in range(128):
             if match and chr(c).upper() == match[0]:
                 if c < 64:
-                    el.low_first_chars |= (<unsigned long long>1) << c
+                    first.low_chars |= (<unsigned long long>1) << c
                 else:
-                    el.high_first_chars |= (<unsigned long long>1) << (c - 64)
+                    first.high_chars |= (<unsigned long long>1) << (c - 64)
         if match:
-            el.first_state = _FIRST_FAILS
+            first.state = _FIRST_FAILS
     elif impl == _IMPL_REGEX or impl == _IMPL_WORD_REGEX:
         elem = <object>el
         # (if it's already compiled, it could have been given flags of its own)
         flags = elem.__dict__["re"].flags if "re" in elem.__dict__ else elem.flags if impl == _IMPL_REGEX else 0
         scan = _scan_regex(elem.reString, flags, &min_width)
         if scan is not None and not flags & re.IGNORECASE:
-            el.low_first_chars |= scan.low_first_chars
-            el.high_first_chars |= scan.high_first_chars
+            first.low_chars |= scan.low_first_chars
+            first.high_chars |= scan.high_first_chars
             if min_width:
-                el.first_state = _FIRST_FAILS
+                first.state = _FIRST_FAILS
             elif not scan.opaque and _is_pure(el):
-                el.first_state = _FIRST_EMPTY
+                first.state = _FIRST_EMPTY
     elif impl == _IMPL_EMPTY:
         if _is_pure(el):
-            el.first_state = _FIRST_EMPTY
+            first.state = _FIRST_EMPTY
     elif impl == _IMPL_STRING_END:
-        el.first_state = _FIRST_FAILS
-    elif impl == _IMPL_AND:
-        for elem in _get_exprs(el):
-            if not isinstance(elem, _ParserElementBase) or isinstance(elem, _ErrorStop_cls):
-                return 0
-            sub = <_ParserElementBase>elem
-            _add_first_chars(el, sub)
-            if sub.first_state != _FIRST_EMPTY:
-                el.first_elem = sub if sub.first_elem is None else sub.first_elem
-                el.first_state = sub.first_state
-                return 0
-        if _get_exprs(el) and _is_pure(el):
-            el.first_state = _FIRST_EMPTY
-    elif impl == _IMPL_MATCH_FIRST or impl == _IMPL_ADAPTIVE_MATCH_FIRST:
+        first.state = _FIRST_FAILS
+    elif impl == _IMPL_AND or impl == _IMPL_MATCH_FIRST or impl == _IMPL_ADAPTIVE_MATCH_FIRST:
+        # (_get_exprs always returns what it's given if that can be relied on)
+        if not _can_rely_on(el.c_exprs):
+            return None
+        exprs = _get_exprs(el)
         matches_empty = False
-        for elem in _get_exprs(el):
-            if not isinstance(elem, _ParserElementBase):
-                return 0
-            sub = <_ParserElementBase>elem
-            _add_first_chars(el, sub)
-            if sub.first_state == _FIRST_UNKNOWN:
-                return 0
-            if sub.first_state == _FIRST_EMPTY:
+        for elem in exprs:
+            if not isinstance(elem, _ParserElementBase) or isinstance(elem, _ErrorStop_cls):
+                return None
+            state = _add_first_chars(first, <_ParserElementBase>elem)
+            if impl == _IMPL_AND:
+                if state != _FIRST_EMPTY:
+                    first.state = state
+                    return _get_first_elem(<_ParserElementBase>elem)
+            elif state == _FIRST_UNKNOWN:
+                return None
+            elif state == _FIRST_EMPTY:
                 matches_empty = True
-        if not matches_empty:
-            if _get_exprs(el):
-                el.first_state = _FIRST_FAILS
-        elif impl == _IMPL_MATCH_FIRST and _is_pure(el):
-            el.first_state = _FIRST_EMPTY
-    elif impl == _IMPL_NOT_ANY:
-        elem = _get_expr(el)
-        if isinstance(elem, _ParserElementBase):
-            sub = <_ParserElementBase>elem
-            _add_first_chars(el, sub)
-            if not sub.try_impl or sub.first_state == _FIRST_UNKNOWN:
-                pass
-            elif sub.first_state == _FIRST_EMPTY:
-                el.first_state = _FIRST_FAILS
-            elif _is_pure(el):
-                el.first_state = _FIRST_EMPTY
+        if impl != _IMPL_AND and not matches_empty:
+            if exprs:
+                first.state = _FIRST_FAILS
+        elif exprs and impl != _IMPL_ADAPTIVE_MATCH_FIRST and _is_pure(el):
+            first.state = _FIRST_EMPTY
     elif impl != _IMPL_NO_CACHE_IN_PYTHON and (
         impl != _IMPL_PYTHON or (<object>el).failsLikeExpr
     ):
         elem = _get_expr(el)
         if not isinstance(elem, _ParserElementBase):
-            return 0
+            return None
         if (impl == _IMPL_MULTIPLE or impl == _IMPL_ZERO_OR_MORE) and (<object>el).not_ender is not None:
-            return 0
-        sub = <_ParserElementBase>elem
-        _add_first_chars(el, sub)
-        if sub.first_state == _FIRST_FAILS and (impl == _IMPL_ZERO_OR_MORE or impl == _IMPL_OPTIONAL):
+            return None
+        state = _add_first_chars(first, <_ParserElementBase>elem)
+        if impl == _IMPL_NOT_ANY:
+            if not (<_ParserElementBase>elem).try_impl or state == _FIRST_UNKNOWN:
+                pass
+            elif state == _FIRST_EMPTY:
+                first.state = _FIRST_FAILS
+            elif _is_pure(el):
+                first.state = _FIRST_EMPTY
+        elif state == _FIRST_FAILS and (impl == _IMPL_ZERO_OR_MORE or impl == _IMPL_OPTIONAL):
             if _is_pure(el):
-                el.first_state = _FIRST_EMPTY
-        elif sub.first_state == _FIRST_FAILS:
-            el.first_elem = sub if sub.first_elem is None else sub.first_elem
-            el.first_state = _FIRST_FAILS
-        elif sub.first_state == _FIRST_EMPTY:
+                first.state = _FIRST_EMPTY
+        elif state == _FIRST_FAILS:
+            first.state = _FIRST_FAILS
+            return _get_first_elem(<_ParserElementBase>elem)
+        elif state == _FIRST_EMPTY:
             if (impl == _IMPL_ENHANCE or impl == _IMPL_FOLLOWED_BY or impl == _IMPL_OPTIONAL) and _is_pure(el):
-                el.first_state = _FIRST_EMPTY
-    return 0
+                first.state = _FIRST_EMPTY
+    return None
+
+cdef object _get_first_elem(_ParserElementBase sub):
+    """Get what first_elem is for an element that fails when sub does."""
+    first_elem = sub.first_elem
+    return sub if first_elem is None else first_elem
 
 def _get_first_chars(elem):
     """Python-level access to what _load_first_chars finds, for testing: a string of the ASCII characters that parsing elem
     has to be tried at, and whether it matches nothing at any other ASCII character (rather than failing there), or None if
     parsing it always has to be tried."""
     cdef _ParserElementBase el = elem
-    if el.first_epoch != _ready_epoch:
-        _load_first_chars(el)
-    if el.first_state == _FIRST_UNKNOWN:
-        return None
-    return _get_chars(el.low_first_chars, el.high_first_chars), el.first_state == _FIRST_EMPTY
-
-cdef int _add_first_chars(_ParserElementBase el, _ParserElementBase sub) except -1:
-    """Add the first chars of sub, which is in el, to those of el."""
-    if sub.first_epoch != _ready_epoch:
-        _load_first_chars(sub)
-    el.low_first_chars |= sub.low_first_chars
-    el.high_first_chars |= sub.high_first_chars
-    return 0
+    _start_reading()
+    try:
+        if el.first_epoch != _ready_epoch:
+            _load_first_chars(el, NULL)
+        if el.first_state == _FIRST_UNKNOWN:
+            return None
+        return _get_chars(el.low_first_chars, el.high_first_chars), el.first_state == _FIRST_EMPTY
+    finally:
+        _stop_reading()
 
 cdef inline bint _fails_at_first_char(_ParseState st, _ParserElementBase el, Py_ssize_t loc, bint call_pre_parse) except -1:
     """Whether parsing el at loc fails because it can't start with the character there, in which case this does everything
@@ -8672,7 +9522,8 @@ cdef inline bint _fails_at_first_char(_ParseState st, _ParserElementBase el, Py_
     cdef Py_ssize_t start_loc = loc
     cdef long c
     if el.first_epoch != _ready_epoch:
-        _load_first_chars(el)
+        _load_first_chars(el, NULL)
+    _after_check()
     if el.first_state != _FIRST_FAILS:
         return False
     if call_pre_parse and el.c_callPreparse and el.c_skipWhitespace:
@@ -8682,10 +9533,10 @@ cdef inline bint _fails_at_first_char(_ParseState st, _ParserElementBase el, Py_
     c = <long>_cPyparsing_str_char(st.instring, loc)
     if c >= 128 or ((el.low_first_chars >> c) if c < 64 else (el.high_first_chars >> (c - 64))) & 1:
         return False
-    if el.first_elem is None:
-        _fail(st, loc, el.errmsg, el)
-    else:
-        _fail(st, loc, el.first_elem.errmsg, el.first_elem)
+    first_elem = el.first_elem
+    if first_elem is None:
+        first_elem = el
+    _fail(st, loc, (<_ParserElementBase>first_elem).c_errmsg, first_elem)
     # (what's in el would have been parsed at loc)
     _parsed_without_caching(st, el, start_loc if el.impl >= _IMPL_FIRST_TOKEN or el.impl == _IMPL_CASELESS_LITERAL else loc, True)
     return True
@@ -8695,8 +9546,13 @@ cdef object _parse_elem(_ParseState st, elem, Py_ssize_t loc, bint do_actions, b
     cdef _ParserElementBase el
     if not isinstance(elem, _ParserElementBase):
         return _parse_in_python(st, elem, loc, do_actions, call_pre_parse)
+    # (everything that nests in the C-level parser goes through here)
+    if _cPyparsing_is_stack_used_up(&st.stack_limit):
+        _raise_stack_used_up()
+    if loc < 0:
+        st.readable = False
     el = <_ParserElementBase>elem
-    if el.ready_epoch != _ready_epoch:
+    if not _is_ready(el):
         _get_ready_to_parse(el)
     if not el.parse_impl or st.mode == _MODE_PYTHON:
         return _parse_in_python(st, elem, loc, do_actions, call_pre_parse)
@@ -8770,6 +9626,15 @@ cdef object _parse_packrat(_ParseState st, _ParserElementBase el, Py_ssize_t loc
 #  with (caches at start loc can't be reused, so start usefullness at False)
 cdef list _incremental_parent_usefullness_obj = [False]
 
+cdef _set_incremental_parent_usefullness_obj(list usefullness_obj):
+    """Set _incremental_parent_usefullness_obj, which other threads could be using."""
+    global _incremental_parent_usefullness_obj
+    _lock()
+    old_usefullness_obj = _incremental_parent_usefullness_obj
+    _incremental_parent_usefullness_obj = usefullness_obj
+    _unlock()
+    _keep_for_readers(old_usefullness_obj)
+
 cdef _reload_incremental(_ParseState st):
     """Do the part of _reload for incremental mode."""
     instring = st.instring
@@ -8781,7 +9646,7 @@ cdef _reload_incremental(_ParseState st):
             # instring, common prefix len, common suffix len
             (instring, len(instring), len(instring)),
         ]
-        for other_instring in all_prefixes_and_suffixes:
+        for other_instring in list(all_prefixes_and_suffixes):  # (since another thread could be adding to it)
             # [CPYPARSING] compute common prefix/suffix lengths in C when possible
             common_prefix_len = _common_prefix_len(instring, other_instring)
             common_suffix_len = _common_suffix_len(instring, other_instring)
@@ -8824,10 +9689,9 @@ cdef object _parse_incremental(_ParseState st, _ParserElementBase el, Py_ssize_t
     cdef bint is_instring, hit_is_foreign, hit_is_fatal
     cdef int lookup_bools
     # [CPYPARSING] track the highest loc parsed at (see _incremental_highest_loc)
-    global _incremental_highest_loc, _incremental_highest_instring, _incremental_running_highest_loc
-    global _incremental_parent_usefullness_obj
+    global _incremental_highest_loc, _incremental_running_highest_loc
     cdef Py_ssize_t outer_highest_loc = _incremental_highest_loc
-    outer_highest_instring = _incremental_highest_instring
+    outer_highest_instring = _read(_incremental_highest_instring)
     cdef Py_ssize_t outer_running_highest_loc = _incremental_running_highest_loc
 
     # update furthest_loc
@@ -8906,7 +9770,7 @@ cdef object _parse_incremental(_ParseState st, _ParserElementBase el, Py_ssize_t
     # [CPYPARSING] start tracking the highest loc parsed at in this parse
     if outer_highest_instring is not st.instring:
         _incremental_running_highest_loc = 0
-    _incremental_highest_instring = st.instring
+    _set_incremental_highest_instring(st.instring)
     _incremental_highest_loc = loc
 
     # handle the hit if we got one
@@ -8941,8 +9805,8 @@ cdef object _parse_incremental(_ParseState st, _ParserElementBase el, Py_ssize_t
                 #  [CPYPARSING] (a fatal failure is raised again as a ParseSyntaxException, whatever kind of
                 #  ParseFatalException it was)
                 if hit_is_fatal:
-                    return _fail_with(st, _ParseSyntaxException_cls(st.instring, hit_loc, el.errmsg, el))
-                return _fail(st, hit_loc, el.errmsg, el)
+                    return _fail_with(st, _ParseSyntaxException_cls(st.instring, hit_loc, el.c_errmsg, el))
+                return _fail(st, hit_loc, el.c_errmsg, el)
             else:  # hybrid success; hit is (new_loc, ret_toks)
                 new_loc, toks = hit
                 st.loc = new_loc + hit_shift
@@ -8952,9 +9816,9 @@ cdef object _parse_incremental(_ParseState st, _ParserElementBase el, Py_ssize_t
         # otherwise do miss behavior
         st.misses += 1
 
-    outer_parent_usefullness_obj = _incremental_parent_usefullness_obj
+    outer_parent_usefullness_obj = _read(_incremental_parent_usefullness_obj)
     # by default, assume inner caches are useful, so they don't get cleared inside this parse
-    _incremental_parent_usefullness_obj = [True]
+    _set_incremental_parent_usefullness_obj([True])
     try:
         toks = _parse_no_cache(st, el, loc, do_actions, call_pre_parse)
         if st.stale:
@@ -8982,7 +9846,7 @@ cdef object _parse_incremental(_ParseState st, _ParserElementBase el, Py_ssize_t
                     _set_in_cache(st, lookup, (True, st.furthest_loc, _incremental_highest_loc - loc, outer_parent_usefullness_obj))
         return toks
     finally:
-        _incremental_parent_usefullness_obj = outer_parent_usefullness_obj
+        _set_incremental_parent_usefullness_obj(outer_parent_usefullness_obj)
         _end_incremental_highest_loc(st.instring, outer_highest_instring, outer_highest_loc, outer_running_highest_loc)
 
 cdef _cache_incremental_failure(_ParseState st, lookup, outer_parent_usefullness_obj, Py_ssize_t highest_loc_offset):
@@ -8991,7 +9855,7 @@ cdef _cache_incremental_failure(_ParseState st, lookup, outer_parent_usefullness
     # if we're caching a failure for the outer parse, then any inner cache items probably won't be needed
     _incremental_parent_usefullness_obj[0] = False
     if lookup is not None:
-        fail_loc = st.fail_loc if st.fail_kind <= _FAILED_PARSE_EXCEPTION else st.fail_exc.loc
+        fail_loc = _get_fail_loc(st) if st.fail_kind <= _FAILED_PARSE_EXCEPTION else st.fail_exc.loc
         # update furthest_loc
         if fail_loc > st.furthest_loc:
             st.furthest_loc = fail_loc
@@ -9010,6 +9874,8 @@ cdef object _return_to_python(_ParseState st, toks):
         raise _get_failure(st)
     if toks is _no_tokens:
         toks = []
+    elif toks is _none_tokens:
+        toks = None
     elif st.toks_state == _TOKS_CACHED and isinstance(toks, _ParseResultsBase):
         toks = _copy_ParseResults(toks)
     return st.loc, toks
@@ -9023,7 +9889,7 @@ cdef object _parse_from_python(elem, instring, Py_ssize_t loc, doActions, callPr
     """Implement _parseNoCache, _parseCache, or _parseIncremental, depending on mode."""
     cdef _ParserElementBase el = elem
     cdef _ParseState st = _new_state(instring, loc)
-    if el.ready_epoch != _ready_epoch:
+    if not _is_ready(el):
         _get_ready_to_parse(el)
     return _return_to_python(st, _parse_in_mode(st, el, loc, bool(doActions), bool(callPreParse), mode))
 
@@ -9031,7 +9897,7 @@ cdef object _parseImpl_from_python(elem, instring, Py_ssize_t loc, doActions, in
     """Implement the parseImpl method that impl is for."""
     cdef _ParserElementBase el = elem
     cdef _ParseState st = _new_state(instring, loc)
-    if el.ready_epoch != _ready_epoch:
+    if not _is_ready(el):
         _get_ready_to_parse(el)
     return _return_to_python(st, _parse_impl(st, impl, el, loc, bool(doActions)))
 
