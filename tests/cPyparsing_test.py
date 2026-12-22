@@ -5628,6 +5628,18 @@ class FirstCharsTest(ParseTestCase):
         self.assertFalse(pure.copy().addParseAction(lambda: None).pureActions)
         self.assertFalse(pure.copy().addCondition(lambda: True).pureActions)
         self.assertFalse(pure.copy().setParseAction(lambda: None).pureActions)
+        calls = []
+        for change_actions in [
+            lambda elem: elem.parseAction.append(lambda s, loc, toks: calls.append(loc)),
+            lambda elem: elem.parseAction.__setitem__(0, lambda s, loc, toks: calls.append(loc)),
+            lambda elem: setattr(elem, "parseAction", [lambda s, loc, toks: calls.append(loc)]),
+        ]:
+            elem = pure.copy() + "a"
+            self.assertRaises(ParseException, elem.parseString, "b")
+            change_actions(elem.exprs[0])
+            self.assertRaises(ParseException, elem.parseString, "b")
+            self.assertEqual(calls, [0])
+            del calls[:]
 
         # changing an element changes how what it's in gets parsed
         def parses(elem, instring):

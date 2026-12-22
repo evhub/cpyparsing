@@ -39,7 +39,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 # [CPYPARSING] automatically updated by constants.py prior to compilation
 __version__ = "2.4.7.2.6.0"
-__versionTime__ = "22 Dec 2026 10:15 UTC"
+__versionTime__ = "22 Dec 2026 10:58 UTC"
 _FILE_NAME = "cPyparsing.pyx"
 _WRAP_CALL_LINE_NUM = 1850
 
@@ -2273,6 +2273,9 @@ cdef class _ParserElementBase(object):
     # notice when what the C-level parser found out from an attribute in __dict__ might have changed
     def __setattr__(self, name, value):
         _cPyparsing_generic_setattr(self, name, value)
+        if name == "pureActions":
+            # (see _is_pure)
+            _cPyparsing_generic_setattr(self, "_pure_actions", tuple(self.parseAction) if value else None)
         if self.ready_epoch != 0 and name in _ready_attrs:
             self.ready_epoch = 0
             _changed(self)
@@ -2630,7 +2633,7 @@ class ParserElement(_ParserElementBase):
     """Abstract base level parser element class."""
     # [CPYPARSING] for skipping elements that can't start with the character that they'd be tried at without having to know
     #  what they're written in Python for: set pureActions to True on an element if its parse actions don't do anything that
-    #  anything can notice other than through what they return (adding more parse actions sets it back to False), and
+    #  anything can notice other than through what they return (which is only about the parse actions that it has then), and
     #  failsLikeExpr on a subclass of ParseElementEnhance with its own parseImpl if, whenever parsing expr there fails
     #  without getting anywhere, its parseImpl fails too, without having done anything that anything can notice
     pureActions = False
@@ -9339,7 +9342,18 @@ cdef bint _is_pure(_ParserElementBase el) except -1:
     """Whether succeeding at parsing el won't call anything from Python that could do anything."""
     if el.post_impl == _POST_PYTHON:
         return False
-    return _is_empty(el.c_parseAction) and _can_rely_on(el.c_parseAction) or bool((<object>el).pureActions)
+    if not _can_rely_on(el.c_parseAction):
+        return False
+    if _is_empty(el.c_parseAction):
+        return True
+    if not (<object>el).pureActions:
+        return False
+    # (the parse actions could have been changed since pureActions was set, without using addParseAction)
+    pure_actions = (<object>el).__dict__.get("_pure_actions")
+    if pure_actions is None:
+        return True
+    actions = tuple(el.c_parseAction)
+    return len(actions) == len(pure_actions) and all(fn is pure_fn for fn, pure_fn in zip(actions, pure_actions))
 
 cdef struct _FirstChars:
     # what _load_first_chars has found so far for an element
