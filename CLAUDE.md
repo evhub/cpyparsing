@@ -56,6 +56,15 @@ Bump `development_version` in `constants.py`, run `python constants.py` so that 
 - Coconut depends on the internals of incremental mode (`packrat_context`, and the layout of cache keys and values). To validate a change, compile Coconut's test sources (e.g. `coconut/tests/src/cocotest/agnostic`) with the old and the new build and check that the outputs are byte-identical, then run Coconut's `make test` and `pytest coconut/tests/lsp_test.py` against the new build.
 - The wheels declare free-threading support (`freethreading_compatible`, Cython 3.1+), and Coconut's CI checks that importing its compiler doesn't re-enable the GIL, so keep new module-level state thread-safe.
 
+### The C-level parser
+
+`ParserElement._parse` and the `parseImpl`, `preParse`, and `postParse` methods of the most common classes are done by C-level functions at the end of the module ("the C-level parser" in `cPyparsing.pyx`), which keep track of failures in a `_ParseState` rather than raising an exception for each:
+
+- The methods that Python sees call the same C-level functions, and anything that's overridden (by a subclass, an instance, or replacing a method of one of cPyparsing's own classes) is called from Python instead. A change to how a class parses has to be made in its C-level function.
+- The attributes of `ParserElement` that parsing uses are in C-level slots (`_ParserElementBase`).
+- Parses that can't match the character they're at (`_load_first_chars`), or whose first token doesn't match (`_fails_quickly`), fail without being looked up or cached, and neither are parses that are faster to do again. The highest location in the packrat cache still has to be how far parsing got (`_cache_highest_loc`), since Coconut uses it.
+- Actions and subclasses that are written in Python can opt in to being skipped with `pureActions` and `failsLikeExpr` (see `ParserElement`).
+
 ### cPyparsing-specific features (not in upstream pyparsing)
 
 - **Incremental parsing** (`ParserElement.enableIncremental()`) — Reuses caches across parses of strings with common prefixes/suffixes. Does not fully preserve parse exception error messages.
