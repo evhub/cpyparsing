@@ -5742,6 +5742,10 @@ class ParserEquivalenceTest(ParseTestCase):
                     toks = func()
                 except ParseBaseException as err:
                     results.append((type(err), err.loc, err.msg))
+                except Exception as err:
+                    # (originalTextFor's action raises a TypeError if it's called without calling those of what's in it,
+                    #  which adding an action with callDuringTry to it does)
+                    results.append((type(err), str(err)))
                 else:
                     # (giving empty results a name puts them in themselves, and how many copies of them that goes
                     #  through depends on when they were cached)
