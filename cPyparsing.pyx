@@ -39,7 +39,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 # [CPYPARSING] automatically updated by constants.py prior to compilation
 __version__ = "2.4.7.2.6.0"
-__versionTime__ = "22 Dec 2026 10:58 UTC"
+__versionTime__ = "22 Dec 2026 11:24 UTC"
 _FILE_NAME = "cPyparsing.pyx"
 _WRAP_CALL_LINE_NUM = 1850
 
@@ -1963,6 +1963,25 @@ if _OrderedDict is not None:
         # [CPYPARSING] add __reduce__
         def __reduce__(self):
             return (self.__class__, (self.size,), {"cache": self.cache})
+
+    # [CPYPARSING] Python 2's OrderedDict is written in Python, so two threads can't change it at the same time
+    if not PY_3:
+        _UnlockedFifoCache = _FifoCache
+
+        class _FifoCache(_UnlockedFifoCache):
+            lock = RLock()
+
+            def set(self, key, value):
+                with self.lock:
+                    _UnlockedFifoCache.set(self, key, value)
+
+            def update(self, update_dict):
+                with self.lock:
+                    _UnlockedFifoCache.update(self, update_dict)
+
+            def clear(self):
+                with self.lock:
+                    _UnlockedFifoCache.clear(self)
 
 else:
     class _FifoCache(object):

@@ -4999,8 +4999,11 @@ class MiscellaneousParserTests(ParseTestCase):
 # [CPYPARSING] test that failures cached by packrat parsing are raised again the same way
 class PackratCachedFailureTest(ParseTestCase):
     def runTest(self):
+        import cPyparsing
         from pyparsing import Literal, Word, nums, ParseException, ParserElement
 
+        # (what characters an element can start with is only known on Python 3)
+        always_caches = cPyparsing._simple_regex_min_width("a") != 1
         num = Word(nums)
         pair = num + Literal(";")
         no_num = Word(nums).addCondition(lambda toks: False, message="no num")
@@ -5010,9 +5013,11 @@ class PackratCachedFailureTest(ParseTestCase):
             (no_num, "12", 0, True),
             (no_num + ";", "12;", 1, True),
             # these fail without being cached, since the first token that they start with doesn't match
-            (num, "x", 0, False),
-            (pair, "12y", 2, False),
-            (pair, "1;2", 1, False),
+            (Literal(";"), "x", 0, always_caches),
+            (Literal(";") + num, "1;2", 0, always_caches),
+            (num, "x", 0, always_caches),
+            (pair, "12y", 2, always_caches),
+            (pair, "1;2", 1, always_caches),
         ]:
             ParserElement.resetCache()
             failures = []
