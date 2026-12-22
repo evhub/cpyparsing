@@ -2428,7 +2428,8 @@ class VariableParseActionArgsTest(ParseTestCase):
                          "using class constructors as parse actions")
 
 class EnablePackratParsing(ParseTestCase):
-    def runTest(self):
+    # [CPYPARSING] (not runTest, since what that enables gets disabled again before the tests that this is for)
+    def _runTest(self):
         from pyparsing import ParserElement
         ParserElement.enablePackrat()
 
@@ -4995,15 +4996,68 @@ class MiscellaneousParserTests(ParseTestCase):
             self.assertEqual(len((stmt*(1,))('tests').parseString('test test').tests), 2, "multipled(3) failure with setResultsName")
             self.assertEqual(len((stmt*(2,))('tests').parseString('test test').tests), 2, "multipled(3) failure with setResultsName")
 
+# [CPYPARSING] test empty results that are put in themselves when they're given a name, so that what's added to them later
+#  shows up there too
+class ResultsInThemselvesTest(ParseTestCase):
+    def runTest(self):
+        from pyparsing import Literal, Empty, Optional, Forward, MatchFirst, FollowedBy, Regex, ParserElement
+
+        a, b, c = Literal("a"), Literal("b"), Literal("c")
+        optional_a = Forward()
+        optional_a <<= Optional(a)
+        # with packrat parsing, an element that's parsed again at the same place gets a copy, which has the results in it
+        #  that the first parse got, so what the first parse was in added to them is there, but not what's added to the copy
+        packrat = ParserElement._packratEnabled
+        for make in (
+            lambda: MatchFirst([c, Empty()]),
+            lambda: MatchFirst([Optional(c), a]),
+            lambda: optional_a,
+            lambda: FollowedBy(b),
+        ):
+            for grammar, instring, expected in (
+                (lambda elem: elem + b, "b", ["b"]),
+                (lambda elem: Optional(a) + elem + b, "b", []),
+                (lambda elem: (elem + a) | (elem + b), "b", [] if packrat else ["b"]),
+                (lambda elem: (elem + b + a) | (elem + Regex("bb?")), "bb", ["b"] if packrat else ["bb"]),
+            ):
+                res = grammar(make()("m")).parseString(instring)
+                self.assertEqual(res.asList(), [instring])
+                self.assertEqual(res.m.asList(), expected)
+                res = grammar(make()("m*")).parseString(instring)
+                self.assertEqual(res.asList(), [instring])
+                self.assertEqual([toks.asList() for toks in res.m], [expected])
+
+            # changing the name afterwards works too
+            elem = make()
+            grammar = (elem + a) | (elem + b)
+            self.assertFalse("m" in grammar.parseString("b"))
+            for alternative in grammar.exprs:
+                alternative.exprs[0].resultsName = "m"
+            self.assertEqual(grammar.parseString("b").m.asList(), [] if packrat else ["b"])
+
 # [CPYPARSING] test that failures cached by packrat parsing are raised again the same way
 class PackratCachedFailureTest(ParseTestCase):
     def runTest(self):
+        import cPyparsing
         from pyparsing import Literal, Word, nums, ParseException, ParserElement
 
+        # (what characters an element can start with is only known on Python 3)
+        always_caches = cPyparsing._simple_regex_min_width("a") != 1
         num = Word(nums)
         pair = num + Literal(";")
-        # pair fails past where it starts (at the ';'), and num and Literal(";") fail where they start
-        for expr, instring, loc in [(pair, "12y", 0), (num, "x", 0), (pair, "12y", 2), (pair, "1;2", 1)]:
+        no_num = Word(nums).addCondition(lambda toks: False, message="no num")
+        for expr, instring, loc, is_cached in [
+            # pair fails past where it starts (at the ';'), and no_num fails where it starts
+            (pair, "12y", 0, True),
+            (no_num, "12", 0, True),
+            (no_num + ";", "12;", 1, True),
+            # these fail without being cached, since the first token that they start with doesn't match
+            (Literal(";"), "x", 0, always_caches),
+            (Literal(";") + num, "1;2", 0, always_caches),
+            (num, "x", 0, always_caches),
+            (pair, "12y", 2, always_caches),
+            (pair, "1;2", 1, always_caches),
+        ]:
             ParserElement.resetCache()
             failures = []
             for i in range(2):  # (the second time, packrat parsing gets the failure from the cache)
@@ -5015,7 +5069,7 @@ class PackratCachedFailureTest(ParseTestCase):
                 else:
                     self.fail("%r parsed %r at %d" % (expr, instring, loc))
             if ParserElement._packratEnabled:
-                self.assertEqual(ParserElement.packrat_cache_stats[:2], [hits + 1, misses], "failure not cached")
+                self.assertEqual(ParserElement.packrat_cache_stats[:2], [hits + is_cached, misses], (expr, instring, loc))
             print_(failures[0])
             self.assertEqual(failures[0], failures[1], "cached failure raised differently")
 
@@ -5498,6 +5552,812 @@ class LazyRegexTest(ParseTestCase):
         self.assertEqual(errors, [])
         for elem in elems:
             check_compiled(elem, repr(elem))
+
+# [CPYPARSING] test that what cPyparsing knows about which characters elements can start with is right
+class FirstCharsTest(ParseTestCase):
+    def runTest(self):
+        import random
+        import re
+        import cPyparsing
+        from pyparsing import (
+            Literal, CaselessLiteral, Keyword, Word, Regex, Empty, StringEnd, Forward, Group, Suppress, Optional,
+            ZeroOrMore, OneOrMore, FollowedBy, CharsNotIn, ParseException, nums, originalTextFor,
+        )
+
+        # (only on Python 3 CPython)
+        can_read_regexes = cPyparsing._simple_regex_min_width("a") == 1
+        ascii_chars = [chr(i) for i in range(128)]
+
+        # regexes: the characters that they can match something at, and whether they match nothing at any others
+        digits = "0123456789"
+        whitespace = "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f "
+        for pattern, expected in [
+            ("a", ("a", False)),
+            (r"a?b?c", ("abc", False)),
+            (r"a?b*", ("ab", True)),
+            (r"(?:a|)b", ("ab", False)),
+            (r"[+-]?\d", ("+-" + digits, False)),
+            (r"\s*x", (whitespace + "x", False)),
+            (r"(a|b(c|d))?e", ("abe", False)),
+            (r"\bfoo", ("f", False)),
+            (r"(?=a)b", ("b", False)),
+            (r"(?!a|b)", ("ab", True)),
+            (r"(?!a)c", ("c", False)),
+            (r"x{0,3}y", ("xy", False)),
+            (r"[a-c_-]", ("-_abc", False)),
+            (r"$", None),
+            (r"\b", None),
+            (r"(a)\1", None),
+        ]:
+            self.assertEqual(cPyparsing._simple_regex_first_chars(pattern), expected if can_read_regexes else None, pattern)
+        self.assertEqual(cPyparsing._simple_regex_first_chars("a", re.I), None)
+
+        def rand_regex(rng, depth=0):
+            choice = rng.randrange(10)
+            if depth > 3 or choice < 4:
+                return rng.choice(["a", "b", "x", "=", ":", "-", r"\(", r"\.", r"\w", r"\s", r"\d", r"\W", r"\S", ".", r"\b", "[a-c]", "[^a-c]", r"[\s:]"])
+            elif choice < 6:
+                return "(?:" + rand_regex(rng, depth + 1) + ")" + rng.choice(["?", "*", "+", "{0,2}", "{2}"])
+            elif choice == 6:
+                return "(?:" + rand_regex(rng, depth + 1) + "|" + rand_regex(rng, depth + 1) + ")"
+            elif choice == 7:
+                return rng.choice(["(?!", "(?="]) + rand_regex(rng, depth + 1) + ")"
+            else:
+                return rand_regex(rng, depth + 1) + rand_regex(rng, depth + 1)
+
+        rng = random.Random(0)
+        num_known = 0
+        for _ in range(500):
+            pattern = rand_regex(rng)
+            result = cPyparsing._simple_regex_first_chars(pattern)
+            if result is None:
+                continue
+            num_known += 1
+            first_chars, matches_empty = result
+            compiled = re.compile(pattern)
+            for c in ascii_chars:
+                if c not in first_chars:
+                    for before, after in [("", ""), ("a", "a"), (" ", "b="), ("=", " a")]:
+                        match = compiled.match(before + c + after, len(before))
+                        self.assertEqual(None if match is None else match.group(), "" if matches_empty else None, (pattern, c, before, after))
+        print_("knew the first characters of", num_known, "random regexes")
+        if can_read_regexes:
+            self.assertGreater(num_known, 100)
+
+        # elements
+        def first_chars(elem):
+            """Get which non-whitespace characters elem has to be tried at and whether it matches nothing elsewhere."""
+            result = cPyparsing._get_first_chars(elem)
+            return None if result is None else (result[0].lstrip(whitespace), result[1])
+
+        expr = Forward()
+        expr <<= Literal("x") | Group(Suppress("(") + expr + ")")
+        if can_read_regexes:
+            for elem, expected in [
+                (Literal("a"), ("a", False)),
+                (Literal("abc"), ("a", False)),
+                (CaselessLiteral("abc"), ("Aa", False)),
+                (Keyword("if"), ("i", False)),
+                (Word("ab", "c"), ("ab", False)),
+                (Regex(r"\d+"), (digits, False)),
+                (Empty(), ("", True)),
+                (StringEnd(), ("", False)),
+                (Optional("a"), ("a", True)),
+                (ZeroOrMore("a"), ("a", True)),
+                (OneOrMore("a"), ("a", False)),
+                (Optional("a") + "b", ("ab", False)),
+                (Optional("a") + ZeroOrMore("b"), ("ab", True)),
+                (~Literal("a") + Regex(r"\w"), None),  # (\w can match characters that aren't ASCII, but only ASCII ones matter)
+                (FollowedBy("a") + Word("abc"), ("a", False)),
+                (Literal("a") | "b", ("ab", False)),
+                (Literal("a") ^ "b", None),
+                (expr, ("(x", False)),
+                (CharsNotIn("a"), None),
+                (Literal("a").ignore("#"), None),
+                (Literal("a").copy().setDebug(), None),
+                (Literal("a").setFailAction(lambda *args: None), None),
+                (originalTextFor(Literal("a")), ("a", False)),
+                # (what's before an element could do something, except if it's marked as not doing anything)
+                (Empty().setParseAction(lambda: None) + "a", None),
+                (Literal("a").setParseAction(lambda: None) + "b", ("a", False)),
+            ]:
+                if expected is None and isinstance(elem, cPyparsing.And) and isinstance(elem.exprs[0], cPyparsing.NotAny):
+                    expected = (first_chars(Regex(r"\w"))[0], False)
+                self.assertEqual(first_chars(elem), expected, repr(elem))
+        pure = Empty().setParseAction(lambda: "pure")
+        pure.pureActions = True
+        self.assertEqual(first_chars(pure + "a"), ("a", False) if can_read_regexes else first_chars(Literal("a")))
+        self.assertEqual((pure + "a").parseString("a").asList(), ["pure", "a"])
+        self.assertTrue(pure.copy().pureActions)
+        self.assertFalse(pure.copy().addParseAction(lambda: None).pureActions)
+        self.assertFalse(pure.copy().addCondition(lambda: True).pureActions)
+        self.assertFalse(pure.copy().setParseAction(lambda: None).pureActions)
+        calls = []
+        for change_actions in [
+            lambda elem: elem.parseAction.append(lambda s, loc, toks: calls.append(loc)),
+            lambda elem: elem.parseAction.__setitem__(0, lambda s, loc, toks: calls.append(loc)),
+            lambda elem: setattr(elem, "parseAction", [lambda s, loc, toks: calls.append(loc)]),
+        ]:
+            elem = pure.copy() + "a"
+            self.assertRaises(ParseException, elem.parseString, "b")
+            change_actions(elem.exprs[0])
+            self.assertRaises(ParseException, elem.parseString, "b")
+            self.assertEqual(calls, [0])
+            del calls[:]
+
+        # changing an element changes how what it's in gets parsed
+        def parses(elem, instring):
+            try:
+                return elem.parseString(instring).asList()
+            except ParseException as err:
+                return err.loc, err.msg
+        inner = Forward()
+        inner <<= Literal("a")
+        choices = Literal("b") | "c"
+        outer = Group(inner) + choices
+        for _ in range(2):
+            self.assertEqual(parses(outer, "ab"), [["a"], "b"])
+            self.assertEqual(parses(outer, "xb"), (0, 'Expected "a"'))
+            inner <<= Literal("x")
+            self.assertEqual(parses(outer, "xb"), [["x"], "b"])
+            self.assertEqual(parses(outer, "ab"), (0, 'Expected "x"'))
+            inner <<= Literal("a")
+        self.assertEqual(parses(outer, "ad")[0], 1)
+        choices.append(Literal("d"))
+        self.assertEqual(parses(outer, "ad"), [["a"], "d"])
+        self.assertEqual(parses(outer, "#ab"), (0, 'Expected "a"'))
+        outer.ignore("#")
+        self.assertEqual(parses(outer, "#ab"), [["a"], "b"])
+        nowhere = Empty() + "a"
+        self.assertEqual(parses(nowhere, "b"), (0, 'Expected "a"'))
+        nowhere.exprs[0].addCondition(lambda s, loc, toks: False, message="nope")
+        self.assertEqual(parses(nowhere, "b"), (0, "nope"))
+
+# [CPYPARSING] test that skipping and not caching parses, and parsing without calling any Python, never changes what
+#  parsing does
+class ParserEquivalenceTest(ParseTestCase):
+    def runTest(self):
+        import random
+        import cPyparsing
+        from pyparsing import (
+            Literal, CaselessLiteral, Keyword, Word, Regex, Empty, StringEnd, CharsNotIn, And, MatchFirst, Or, Forward,
+            Group, Suppress, Combine, Optional, ZeroOrMore, OneOrMore, FollowedBy, originalTextFor,
+            ParseException, ParseFatalException, ParseBaseException, ParserElement, ParseResults,
+        )
+
+        log = []
+
+        def make_action(name, kind):
+            def action(s, loc, toks):
+                log.append((name, loc, toks.asList()))
+                if kind == "return":
+                    return [name, len(toks)]
+                elif kind == "fail" and len(toks) == 1:
+                    raise ParseException(s, loc, "failed by " + name)
+                elif kind == "fatal" and len(toks) == 2:
+                    raise ParseFatalException(s, loc, "stopped by " + name)
+            return action
+
+        def make_token(rng):
+            choice = rng.randrange(12)
+            if choice < 5:
+                return Literal(rng.choice(["a", "b", "c", "(", ",", "ab", "bc"]))
+            return [
+                lambda: Keyword(rng.choice(["a", "ab"])),
+                lambda: CaselessLiteral("Ab"),
+                lambda: Word("ab", "bc"),
+                lambda: Regex(rng.choice([r"a+", r"(?P<n>a|b)c?", r"(?!a)\w", r"b?c", r"a*", r"\bb"])),
+                lambda: StringEnd(),
+                lambda: Empty(),
+                lambda: CharsNotIn("ab "),
+            ][choice - 5]()
+
+        def make_elem(rng, depth):
+            if depth <= 0:
+                elem = make_token(rng)
+            else:
+                make = lambda: make_elem(rng, depth - 1)
+                recursive = Forward()
+                elem = rng.choice([
+                    lambda: And([make() for _ in range(rng.randint(1, 3))]),
+                    lambda: And([make() for _ in range(rng.randint(1, 3))]),
+                    lambda: MatchFirst([make() for _ in range(rng.randint(2, 4))]),
+                    lambda: MatchFirst([make() for _ in range(rng.randint(2, 4))]),
+                    lambda: Or([make(), make()]),
+                    lambda: Optional(make()),
+                    lambda: ZeroOrMore(Literal(rng.choice("ab,")) + make()),
+                    lambda: OneOrMore(Literal(rng.choice("ab,")) + make(), stopOn=rng.choice([None, "c"])),
+                    lambda: ~make(),
+                    lambda: FollowedBy(make()),
+                    lambda: Group(make()),
+                    lambda: Suppress(make()),
+                    lambda: Combine(make()),
+                    lambda: originalTextFor(make()),
+                    lambda: make() - make(),
+                    lambda: recursive << (("(" + recursive + ")") | make()),
+                ])()
+                elem = recursive if elem is None else elem
+            if rng.random() < 0.2:
+                elem = elem.setResultsName(rng.choice("mn"), listAllMatches=rng.random() < 0.3)
+            if rng.random() < 0.25:
+                elem = elem.addParseAction(
+                    make_action("action%d" % rng.randrange(100), rng.choice(["log", "return", "fail", "fatal"])),
+                    callDuringTry=rng.random() < 0.3,
+                )
+            if rng.random() < 0.05:
+                elem = elem.copy().leaveWhitespace()
+            if rng.random() < 0.03:
+                elem.ignore(",")
+            if rng.random() < 0.03:
+                elem.setFailAction(lambda s, loc, expr, err: log.append(("failed", loc, err.loc, err.msg)))
+            return elem
+
+        def get_highest_loc():
+            """Get the highest location that's in the packrat cache, which is how Coconut finds out how far parsing got."""
+            return max([-1] + [lookup[2] for lookup in ParserElement.packrat_cache.cache])
+
+        def show(toks, depth=5):
+            """Get what's in toks, up to the given depth, since giving empty results a name can put them in themselves."""
+            if not isinstance(toks, ParseResults):
+                return repr(toks)
+            elif not depth:
+                return "..."
+            else:
+                return [show(tok, depth - 1) for tok in toks], [(name, show(toks[name], depth - 1)) for name in sorted(toks.keys())]
+
+        def do_parse(elem, instring, packrat):
+            """Get what happens when parsing instring."""
+            del log[:]
+            results = []
+            for func in [
+                lambda: elem.parseString(instring),
+                lambda: elem._parse(instring, min(1, len(instring)))[1],
+            ]:
+                try:
+                    toks = func()
+                except ParseBaseException as err:
+                    results.append((type(err), err.loc, err.msg))
+                except Exception as err:
+                    # (originalTextFor's action raises a TypeError if it's called without calling those of what's in it,
+                    #  which adding an action with callDuringTry to it does)
+                    results.append((type(err), str(err)))
+                else:
+                    results.append((show(toks), ))
+                if packrat:
+                    results.append(get_highest_loc())
+            results.append(log[:])
+            return results
+
+        def parse_in_python(self, instring, loc, doActions=True, callPreParse=True):
+            return cPyparsing._parse_no_cache_in_python(self, instring, loc, doActions, callPreParse)
+
+        def parse_with_cache(self, instring, loc, doActions=True, callPreParse=True):
+            """What _parseCache does, with nothing skipped."""
+            lookup = (self, instring, loc, callPreParse | doActions << 1, ParserElement.packrat_context)
+            cache = ParserElement.packrat_cache
+            value = cache.get(lookup)
+            if value is cache.not_in_cache:
+                try:
+                    value = parse_in_python(self, instring, loc, doActions, callPreParse)
+                except ParseBaseException as err:
+                    cache.set(lookup, (type(err), (err.pstr, err.loc, err.msg)))
+                    raise
+                cache.set(lookup, (value[0], value[1].copy()))
+                return value
+            elif isinstance(value[0], type):
+                raise value[0](*value[1])
+            else:
+                return value[0], value[1].copy()
+
+        was_packrat = ParserElement._packratEnabled
+        old_cache_size = getattr(ParserElement.packrat_cache, "size", None)
+        old_parse = ParserElement.__dict__["_parse"]
+        num_parsed = 0
+        try:
+            for seed in range(400):
+                rng = random.Random(seed)
+                elem = make_elem(rng, rng.randint(1, 4)).streamline()
+                instrings = ["".join(rng.choice("aaabbcc((),  A\u00e0") for _ in range(rng.randrange(8))) for _ in range(4)]
+                for packrat in (False, True):
+                    if packrat:
+                        ParserElement._packratEnabled = False
+                        ParserElement.enablePackrat(None)
+                    all_results = []
+                    for parse in (
+                        parse_with_cache if packrat else parse_in_python,
+                        ParserElement.__dict__["_parseCache" if packrat else "_parseNoCache"],
+                    ):
+                        ParserElement._parse = parse
+                        ParserElement.resetCache()
+                        all_results.append([do_parse(elem, instring, packrat) for instring in instrings])
+                    for instring, expected, results in zip(instrings, *all_results):
+                        self.assertEqual(results, expected, "seed=%r, packrat=%r, instring=%r, elem=%r" % (seed, packrat, instring, elem))
+                        num_parsed += len(expected[0]) == 1
+        finally:
+            ParserElement._packratEnabled = False
+            if was_packrat:
+                ParserElement.enablePackrat(old_cache_size)
+            else:
+                ParserElement._parse = old_parse
+            ParserElement.resetCache()
+        print_("parsed", num_parsed, "random strings")
+        self.assertGreater(num_parsed, 500)
+
+        # replacing one of the methods that cPyparsing doesn't call from Python makes it call it
+        calls = []
+        old_parse_impl = Literal.__dict__["parseImpl"]
+        def new_parse_impl(self, instring, loc, doActions=True):
+            calls.append(loc)
+            return old_parse_impl(self, instring, loc, doActions)
+        elem = Literal("ab") + Literal("cd")
+        elem.parseString("abcd")
+        try:
+            Literal.parseImpl = new_parse_impl
+            self.assertEqual(elem.parseString("abcd").asList(), ["ab", "cd"])
+            self.assertEqual(calls, [0, 2])
+        finally:
+            Literal.parseImpl = old_parse_impl
+        elem.parseString("abcd")
+        self.assertEqual(calls, [0, 2])
+        replaced = Literal("cd")
+        replaced.parseImpl = lambda instring, loc, doActions=True: (loc, ["replaced"])
+        self.assertEqual((elem + replaced).parseString("abcdef").asList(), ["ab", "cd", "replaced"])
+        with_break = elem.exprs[1].setBreak()._parse
+        try:
+            self.assertTrue(with_break is not with_break._originalParseMethod)
+            elem.exprs[1]._parse = lambda *args: calls.append(args[1]) or with_break._originalParseMethod(*args)
+            elem.exprs[1]._parse._originalParseMethod = with_break._originalParseMethod
+            self.assertEqual(elem.parseString("abcd").asList(), ["ab", "cd"])
+            self.assertEqual(calls, [0, 2, 2])
+        finally:
+            elem.exprs[1].setBreak(False)
+        self.assertEqual(elem.parseString("abcd").asList(), ["ab", "cd"])
+        self.assertEqual(calls, [0, 2, 2])
+
+# [CPYPARSING] what subclasses, actions, and callers can do that the C-level parser has to work with
+class CustomElementsTest(ParseTestCase):
+    def runTest(self):
+        from pyparsing import (
+            Literal, Keyword, Word, Regex, OneOrMore, ZeroOrMore, Optional, PrecededBy, Token, Group, Suppress, FollowedBy, And,
+            CharsNotIn, Empty, ParseException, alphas, nums,
+        )
+
+        def get_result(elem, instring):
+            """Get the tokens from parsing instring, or the type and location of the exception that it raises."""
+            try:
+                return elem.parseString(instring).asList()
+            except ParseException as err:
+                return ParseException, err.loc
+            except Exception as err:
+                return type(err)
+
+        # locations before the start of the string (reading characters from there would be reading other memory)
+        class Back(Token):
+            name = "Back"
+            def parseImpl(self, instring, loc, doActions=True):
+                return loc - 1, []
+        class SkipBack(Literal):
+            def preParse(self, instring, loc):
+                return loc - 2
+        self.assertEqual(get_result(Back() + Word(alphas), "abc"), ["abc"])
+        self.assertEqual(get_result(Back() + Back() + Literal("c") + Regex("a"), "abc"), (ParseException, -2))
+        self.assertEqual(get_result(Back() + ZeroOrMore(Literal("a") | "b"), "abc"), [])
+        self.assertEqual(get_result(Back() + ZeroOrMore(Literal("a") | "c"), "abc"), ["c", "a"])
+        self.assertEqual(get_result(Empty() + SkipBack("bc") + Literal("a"), "abc"), ["bc", "a"])
+        self.assertEqual(get_result(Word(alphas) + PrecededBy(Literal("x") | "y", 1) + Word(nums), "ab1"), (ParseException, -1))
+
+        # tokens that are None
+        class NoneFromParseImpl(Token):
+            name = "NoneFromParseImpl"
+            def parseImpl(self, instring, loc, doActions=True):
+                return None
+        class NoneFromPostParse(Token):
+            name = "NoneFromPostParse"
+            def postParse(self, instring, loc, tokenlist):
+                return None
+        class NoneTokens(Token):
+            name = "NoneTokens"
+            def parseImpl(self, instring, loc, doActions=True):
+                return loc, None
+        class NoneTokensInPostParse(NoneTokens):
+            def postParse(self, instring, loc, tokenlist):
+                return [repr(tokenlist)]
+        self.assertEqual(get_result(NoneFromParseImpl() | "a", "a"), TypeError)
+        self.assertEqual(get_result(NoneFromPostParse() | "a", "a"), [])
+        self.assertEqual(get_result(NoneFromPostParse()("name") + "a", "a"), ["a"])
+        self.assertEqual(get_result(NoneTokens() + "a", "a"), ["a"])
+        self.assertEqual(get_result(NoneTokensInPostParse() + "a", "a"), ["None", "a"])
+
+        # actions that keep the tokens that they're given
+        saved = []
+        bracketed = Word(alphas).setParseAction(lambda t: "<" + t[0] + ">").addParseAction(lambda t: saved.append(t))
+        kept = Word(alphas).setParseAction(lambda t: saved.append(t))
+        for elem, expected in [(bracketed, "<abc>"), (kept, "abc")]:
+            for _ in range(2):
+                del saved[:]
+                result = get_result(Suppress("(") + elem + Word(nums) + ")", "(abc 123)")
+                self.assertEqual(result, [expected, "123", ")"])
+                self.assertEqual([toks.asList() for toks in saved], [[expected]])
+        # (the next tokens get added to the first ones, and FollowedBy removes the tokens that it gets)
+        kept_empty = Suppress("a").addParseAction(lambda t: saved.append(t))
+        for elem, instring, expected in [
+            (Suppress("a") + kept, "a b", ["b"]),
+            (kept + "2", "b 2", ["b", "2"]),
+            (kept_empty + "b", "a b", ["b"]),
+            (FollowedBy(kept), "b", []),
+        ]:
+            del saved[:]
+            self.assertEqual(get_result(elem, instring), expected)
+            self.assertEqual([toks.asList() for toks in saved], [expected], repr(elem))
+
+        # attributes that a class has instead of the instances
+        class UnderscoreWord(Word):
+            whiteChars = "_"
+        class OtherLiteral(Literal):
+            @property
+            def match(self):
+                return "cd"
+            @match.setter
+            def match(self, match):
+                pass
+        class CaselessKeyword(Keyword):
+            caseless = True
+        class NamedOneOrMore(OneOrMore):
+            errmsg = "from the class"
+        class DebugAnd(And):
+            debug = False
+            parseAction = ()
+        self.assertEqual(get_result(OtherLiteral("ab"), "cd"), (ParseException, 0))
+        self.assertEqual(get_result(CaselessKeyword("ab"), "ab"), ["ab"])
+        self.assertEqual(get_result(NamedOneOrMore(Literal("a")), "aa"), ["a", "a"])
+        self.assertEqual(get_result(NamedOneOrMore(Literal("a")), "b"), (ParseException, 0))
+        self.assertEqual(get_result("x" + DebugAnd([Literal("a"), Literal("b")]), "x a b"), ["x", "a", "b"])
+        # (Word changes what class it is, but the instance's whiteChars are still the ones that were set for it)
+        self.assertEqual(get_result("x" + UnderscoreWord("ab"), "x ab"), ["x", "ab"])
+        self.assertEqual(get_result("x" + UnderscoreWord("ab"), "x_ab"), (ParseException, 1))
+
+        # exceptions with a loc that isn't an int
+        def fail(instring, loc, toks):
+            raise ParseException(instring, None, "failed")
+        failing = Literal("a").setParseAction(fail)
+        self.assertEqual(get_result(Optional(failing) + "a", "a"), ["a"])
+        self.assertEqual(get_result(ZeroOrMore(failing) + "a", "a"), ["a"])
+        self.assertEqual(get_result(Optional(failing + "b") + Optional(failing + "c") + "a", "a"), ["a"])
+        self.assertEqual(get_result(failing, "a"), (ParseException, None))
+        # (Python 2 can compare None with an int)
+        self.assertEqual(get_result(failing | "a", "a"), TypeError if PY_3 else ["a"])
+
+        # attributes that don't exist
+        for name in ("expr", "exprs", "other"):
+            try:
+                getattr(CharsNotIn("a"), name)
+            except AttributeError as err:
+                self.assertEqual(str(err), "'CharsNotIn' object has no attribute '" + name + "'")
+            else:
+                self.assertTrue(False, name)
+
+# [CPYPARSING] test that changing elements after they've been used works
+class ChangeUsedElementsTest(ParseTestCase):
+    def runTest(self):
+        import copy
+        import pickle
+        import re
+        from pyparsing import Literal, Keyword, Word, Regex, Empty, Group, And, ParseException
+
+        def can_parse(elem, instring):
+            try:
+                elem.parseString(instring)
+            except ParseException:
+                return False
+            return True
+
+        def check_change(elem, change, instring):
+            """Check that elem can only parse instring once change has been called on it."""
+            # (used both by itself and as part of something else)
+            outer = "(" + Group(elem) + ")"
+            for _ in range(2):
+                self.assertFalse(can_parse(elem, instring), (elem, instring))
+                self.assertFalse(can_parse(outer, "( " + instring + ")"), (elem, instring))
+            change(elem)
+            for _ in range(2):
+                self.assertTrue(can_parse(elem, instring), (elem, instring))
+                self.assertTrue(can_parse(outer, "( " + instring + ")"), (elem, instring))
+
+        # exprs
+        c = Literal("c")
+        def add_twice(elem):
+            elem.exprs.append(Literal("e"))
+            self.assertTrue(can_parse(elem, "e"))
+            self.assertFalse(can_parse(elem, "c"))
+            elem.exprs.append(c)
+        def add_in_place(elem):
+            elem.exprs += [c]
+        for change in [
+            add_twice,
+            add_in_place,
+            lambda elem: elem.exprs.append(c),
+            lambda elem: elem.exprs.extend([c]),
+            lambda elem: elem.exprs.insert(1, c),
+            lambda elem: elem.exprs.__setitem__(0, c),
+            lambda elem: elem.exprs.__setitem__(slice(1), [c]),
+            lambda elem: setattr(elem, "exprs", [c]),
+        ]:
+            check_change(Literal("a") | Literal("b") | Regex("d"), change, "c")
+        for change in [
+            lambda elem: elem.exprs.pop(0),
+            lambda elem: elem.exprs.remove(elem.exprs[0]),
+            lambda elem: elem.exprs.__delitem__(0),
+            lambda elem: elem.exprs.__delitem__(slice(1)),
+        ]:
+            check_change(Literal("a") + "b", change, "b")
+        for change in [
+            lambda elem: elem.exprs.reverse(),
+            lambda elem: elem.exprs.sort(key=lambda e: e.name, reverse=True),
+        ]:
+            check_change(Literal("a") + "b", change, "ba")
+        # (a list that isn't cPyparsing's own could change at any time)
+        exprs = [Literal("a"), Literal("b")]
+        elem = Literal("a") | "b"
+        elem.exprs = exprs
+        check_change(elem, lambda elem: exprs.append(c), "c")
+
+        # the other attributes
+        def add_white_char(elem):
+            for e in [elem] + elem.exprs:
+                e.whiteChars.add("_")
+        check_change(Literal("a") + Literal("b"), add_white_char, "a_b")
+        check_change(Literal("a") + Literal("b"), add_white_char, "_ab")
+        def set_match(elem):
+            elem.match = "cd"
+            elem.matchLen = 2
+            elem.firstMatchChar = "c"
+        check_change(Literal("ab"), set_match, "cd")
+        check_change(Keyword("ab"), set_match, "cd")
+        check_change(Literal("ab") + "e", lambda elem: set_match(elem.exprs[0]), "cde")
+        def set_re(elem):
+            elem.re = re.compile("c.")
+            elem.re_match = elem.re.match
+        check_change(Regex("a+"), set_re, "cd")
+        check_change(Word("ab"), set_re, "cd")
+        check_change(Group(Literal("a")), lambda elem: setattr(elem, "expr", c), "c")
+
+        # methods, on just one element
+        def match_anything(instring, loc, doActions=True):
+            return loc + 1, [instring[loc]]
+        elem = Literal("a") + "b"
+        check_change(elem, lambda elem: setattr(elem.exprs[0], "parseImpl", match_anything), "xb")
+        del elem.exprs[0].parseImpl
+        self.assertFalse(can_parse(elem, "xb"))
+        elem.exprs[0].postParse = lambda instring, loc, toks: ["changed"]
+        self.assertEqual(elem.parseString("ab").asList(), ["changed", "b"])
+        # and on the class of some of them
+        class SubRegex(Regex):
+            pass
+        class SubSubRegex(SubRegex):
+            pass
+        for cls in (SubRegex, SubSubRegex):
+            elem = Group(Literal("a") + cls("b"))
+            check_change(elem, lambda elem: setattr(SubRegex, "parseImpl", lambda self, *args: match_anything(*args)), "ax")
+            del SubRegex.parseImpl
+            self.assertFalse(can_parse(elem, "ax"))
+            self.assertTrue(can_parse(elem, "ab"))
+
+        # actions
+        calls = []
+        empty = Empty()
+        elem = empty + "a"
+        self.assertFalse(can_parse(elem, "b"))
+        empty.parseAction.append(lambda instring, loc, toks: calls.append(loc))
+        self.assertFalse(can_parse(elem, "b"))
+        self.assertEqual(calls, [0])
+
+        # copies of elements don't change with them, and can be changed themselves
+        for copy_elem in [
+            lambda elem: elem.copy(),
+            lambda elem: elem.setResultsName("name"),
+            copy.deepcopy,
+            lambda elem: pickle.loads(pickle.dumps(elem, 2)),
+        ]:
+            elem = Literal("a") | Literal("b")
+            self.assertFalse(can_parse(elem, "c"))
+            copied = copy_elem(elem)
+            check_change(elem, lambda elem: elem.exprs.append(c), "c")
+            check_change(copied, lambda elem: elem.exprs.append(c), "c")
+        self.assertEqual(elem.exprs[:], list(elem.exprs))
+        self.assertTrue(isinstance(And([c]).exprs, list))
+
+# [CPYPARSING] test copying and pickling elements whose classes have __slots__ or customize how they're pickled
+class CopySubclassTest(ParseTestCase):
+    def runTest(self):
+        import copy
+        from pyparsing import Literal, Regex, And
+
+        class SlotsRegex(Regex):
+            __slots__ = ("extra", "unset")
+        class SlotsAnd(And):
+            __slots__ = ("extra", "unset")
+        class SubSlotsAnd(SlotsAnd):
+            __slots__ = ("sub_extra",)
+        class GetStateRegex(Regex):
+            def __getstate__(self):
+                state = self.__dict__.copy()
+                state["from_getstate"] = True
+                return state
+        class SetStateRegex(Regex):
+            def __setstate__(self, state):
+                self.__dict__.update(state)
+                self.from_setstate = True
+        class ReduceRegex(Regex):
+            def __reduce__(self):
+                return make_reduce_regex, (self.pattern,)
+        def make_reduce_regex(pattern):
+            elem = ReduceRegex(pattern)
+            elem.from_reduce = True
+            return elem
+
+        copy_funcs = [
+            lambda elem: elem.copy(),
+            lambda elem: elem.setResultsName("name"),
+            copy.copy,
+            copy.deepcopy,
+            # (what pickling does, but for classes that can't be imported)
+            lambda elem: copy.copy(copy.deepcopy(elem)),
+        ]
+        # (Python 2 can't deepcopy compiled regexes)
+        regex_copy_funcs = copy_funcs if PY_3 else copy_funcs[:3]
+        for copy_elem in copy_funcs:
+            for elem in [SlotsRegex("a"), SlotsAnd([Literal("a"), Literal("b")]), SubSlotsAnd([Literal("a"), Literal("b")])]:
+                if isinstance(elem, Regex) and copy_elem not in regex_copy_funcs:
+                    continue
+                elem.leaveWhitespace()
+                elem.extra = "extra"
+                elem.sub_extra = "sub_extra"
+                copied = copy_elem(elem)
+                self.assertTrue(copied is not elem)
+                self.assertTrue(type(copied) is type(elem))
+                self.assertEqual((copied.extra, copied.sub_extra), ("extra", "sub_extra"))
+                self.assertFalse(hasattr(copied, "unset"))
+                self.assertFalse(copied.skipWhitespace)
+                self.assertEqual(copied.parseString("ab").asList(), elem.parseString("ab").asList())
+        for copy_elem in regex_copy_funcs:
+            for cls, attr in [(GetStateRegex, "from_getstate"), (SetStateRegex, "from_setstate"), (ReduceRegex, "from_reduce")]:
+                elem = cls("a+")
+                if cls is not ReduceRegex:
+                    elem.leaveWhitespace().setName("a_name")
+                copied = copy_elem(elem)
+                self.assertTrue(type(copied) is cls)
+                self.assertTrue(getattr(copied, attr), attr)
+                self.assertFalse(hasattr(elem, attr))
+                self.assertEqual((copied.skipWhitespace, copied.name), (elem.skipWhitespace, elem.name))
+                self.assertEqual(copied.parseString("aab").asList(), ["aa"])
+
+# [CPYPARSING] test that threads can use the same elements for the first time at once
+class FirstParseInThreadsTest(ParseTestCase):
+    def runTest(self):
+        from pyparsing import ParserElement
+
+        self.check_threads()
+
+        # incremental mode has more that threads share (and doesn't always keep the messages of the failures it reuses)
+        was_packrat = ParserElement._packratEnabled
+        old_cache_size = getattr(ParserElement.packrat_cache, "size", None)
+        try:
+            for cache_successes, hybrid_mode in [(False, False), (True, False), (True, True)]:
+                ParserElement._incrementalEnabled = False
+                ParserElement.enableIncremental(cache_successes=cache_successes, hybrid_mode=hybrid_mode)
+                self.check_threads(check_msgs=False)
+        finally:
+            ParserElement._incrementalEnabled = False
+            ParserElement._incrementalWithResets = False
+            ParserElement._packratEnabled = False
+            if was_packrat:
+                ParserElement.enablePackrat(old_cache_size)
+            else:
+                ParserElement._parse = ParserElement._parseNoCache
+            ParserElement.resetCache()
+
+    def check_threads(self, check_msgs=True):
+        import threading
+        from pyparsing import (
+            Literal, Keyword, Word, Regex, Forward, Group, Suppress, Optional, ZeroOrMore, OneOrMore, FollowedBy, StringEnd,
+            ParseException, alphas, oneOf,
+        )
+
+        def make_grammar(i):
+            expr = Forward()
+            atom = (
+                Regex(r"\d+")
+                | Keyword("if%d" % i)
+                | Word(alphas + str(i % 10))
+                | Literal("$%d" % i)
+                | Group(Suppress("(") + expr + ")")("group")
+            )
+            term = atom + ZeroOrMore(oneOf("* /") + atom)
+            expr <<= term("term") + ZeroOrMore((Literal("+") | "-") + term) + Optional(Literal(";") | FollowedBy(StringEnd()))
+            return OneOrMore(expr)
+
+        instrings = ["a * (b + 12) / c;", "((x)) + 1 - if2", "(a + ", "$5 $6 + 1", "1 + 2 * (3 - 4) / (5)"]
+        def do_parses(grammar):
+            results = []
+            for instring in instrings:
+                try:
+                    results.append(grammar.parseString(instring, parseAll=True).dump())
+                except ParseException as err:
+                    results.append((err.loc, err.msg if check_msgs else None))
+            return results
+
+        if sys.platform in ("emscripten", "wasi"):
+            # (WebAssembly builds, like Pyodide's, can't start threads)
+            return
+        num_threads = 8
+        # (without the GIL, this usually crashed or got something wrong within a few grammars before there were any locks)
+        has_gil = getattr(sys, "_is_gil_enabled", lambda: True)()
+        for i in range(20 if has_gil else 200):
+            expected = do_parses(make_grammar(i))
+            grammar = make_grammar(i)
+            start = threading.Event()
+            all_results = [None] * num_threads
+            def run_thread(n):
+                start.wait()
+                try:
+                    all_results[n] = do_parses(grammar)
+                except Exception as err:
+                    all_results[n] = err
+            threads = [threading.Thread(target=run_thread, args=(n,)) for n in range(num_threads)]
+            for thread in threads:
+                thread.start()
+            start.set()
+            for thread in threads:
+                thread.join()
+            for results in all_results:
+                self.assertEqual(results, expected)
+
+# [CPYPARSING] test that nesting too deeply raises an error, rather than using up the stack, which would crash
+class DeepNestingTest(ParseTestCase):
+    def runTest(self):
+        import threading
+        import cPyparsing
+        from pyparsing import Literal, Forward, Group, Suppress
+
+        if not cPyparsing._can_check_stack():
+            # (Python could know how deep the stack can get, but we don't)
+            import platform
+            self.assertFalse(sys.platform in ("win32", "darwin"))
+            self.assertFalse(sys.platform.startswith("linux") and platform.libc_ver()[0] == "glibc")
+            return
+        nested = Forward()
+        nested <<= Group(Suppress("(") + nested + Suppress(")")) | Literal("x")
+        def parse_nested(depth):
+            depths = 0
+            toks = nested.parseString("(" * depth + "x" + ")" * depth)[0]
+            while toks != "x":
+                toks = toks[0]
+                depths += 1
+            return depths
+        errors = []
+        def check_nested():
+            try:
+                self.assertEqual(parse_nested(50), 50)
+                try:
+                    parse_nested(200000)
+                except RuntimeError as err:  # (RecursionError is a RuntimeError)
+                    self.assertTrue("maximum recursion depth exceeded" in str(err), err)
+                else:
+                    self.assertTrue(False, "nothing was raised")
+                self.assertEqual(parse_nested(50), 50)
+            except BaseException as err:
+                errors.append(err)
+        check_nested()
+        old_stack_size = threading.stack_size()
+        try:
+            for stack_size in (0, 1024 * 1024, 64 * 1024 * 1024):
+                threading.stack_size(stack_size)
+                thread = threading.Thread(target=check_nested)
+                thread.start()
+                thread.join()
+        finally:
+            threading.stack_size(old_stack_size)
+        self.assertEqual(errors, [])
 
 def makeTestSuite():
     import inspect

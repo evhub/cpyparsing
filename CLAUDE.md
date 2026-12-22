@@ -31,7 +31,7 @@ After editing `cPyparsing.pyx`, run `python constants.py` (the Makefile's instal
 
 ### Single-file Cython module
 
-The entire library is a single Cython file: **`cPyparsing.pyx`** (~8200 lines). This is a modified fork of pyparsing 2.4.7 with cPyparsing-specific modifications marked by `[CPYPARSING]` comments throughout.
+The entire library is a single Cython file: **`cPyparsing.pyx`** (~11700 lines). This is a modified fork of pyparsing 2.4.7 with cPyparsing-specific modifications marked by `[CPYPARSING]` comments throughout.
 
 ### Key files
 
@@ -55,6 +55,19 @@ Bump `development_version` in `constants.py`, run `python constants.py` so that 
 - Coconut refuses to import with a cPyparsing older than its `min_versions["cPyparsing"]` (in `coconut/constants.py`), so publish a release to PyPI before raising that minimum in Coconut.
 - Coconut depends on the internals of incremental mode (`packrat_context`, and the layout of cache keys and values). To validate a change, compile Coconut's test sources (e.g. `coconut/tests/src/cocotest/agnostic`) with the old and the new build and check that the outputs are byte-identical, then run Coconut's `make test` and `pytest coconut/tests/lsp_test.py` against the new build.
 - The wheels declare free-threading support (`freethreading_compatible`, Cython 3.1+), and Coconut's CI checks that importing its compiler doesn't re-enable the GIL, so keep new module-level state thread-safe.
+
+### The C-level parser
+
+`ParserElement._parse` and the `parseImpl`, `preParse`, and `postParse` methods of the most common classes are done by C-level functions at the end of the module ("the C-level parser" in `cPyparsing.pyx`), which keep track of failures in a `_ParseState` rather than raising an exception for each:
+
+- The methods that Python sees call the same C-level functions, and anything that's overridden (by a subclass, an instance, or replacing a method of a class) is called from Python instead. A change to how a class parses has to be made in its C-level function.
+- The attributes of `ParserElement` that parsing uses are in C-level slots (`_ParserElementBase`), and the lists in them are `_WatchedList`s.
+- What it finds out about an element (`_get_ready_to_parse`, `_load_first_chars`) is only used until anything that it looked at changes. Setting an attribute in `_ParserElementBase` or `_ready_attrs`, or changing a `_WatchedList`, is noticed right away, but replacing a method of a class is only noticed at the next `parseString` or `scanString`, and changing an element's `__dict__` directly isn't noticed at all. If it looks at anything else, that has to be noticed too.
+- On free-threaded Python, a C-level slot that another thread could be using can only be replaced with `_lock` and `_keep_for_readers` (see the comment above them), and `dict.get` on a `cdef dict` isn't safe if another thread could be removing the item (use `_get_from_dict`). `FirstParseInThreadsTest` checks this, but only on a free-threaded Python.
+- Nesting in it doesn't count as recursion to Python, so it checks how much of the C stack is left instead, and raises a `RecursionError` before it runs out. Keep the frames of the functions that nest small: anything big that they call should go through a function pointer (see `_impl_functions`), so that it isn't inlined into them.
+- Parses that can't match the character they're at (`_load_first_chars`), or whose first token doesn't match (`_fails_quickly`), fail without being looked up or cached, and neither are parses that are faster to do again. The highest location in the packrat cache still has to be how far parsing got (`_cache_highest_loc`), since Coconut uses it.
+- Giving empty results a name can put them in themselves (`_make_results`), so that what's added to them later shows up under that name too. Whether it does depends on when they're copied, so they're `_TOKS_FOREIGN`, and elements that can match them aren't skipped (`_is_pure_without_name`). With a packrat cache that has a size limit, it also depends on what's no longer in the cache, which isn't the same as before the C-level parser.
+- Actions and subclasses that are written in Python can opt in to being skipped with `pureActions` and `failsLikeExpr` (see `ParserElement`).
 
 ### cPyparsing-specific features (not in upstream pyparsing)
 
