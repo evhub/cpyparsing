@@ -39,7 +39,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 # [CPYPARSING] automatically updated by constants.py prior to compilation
 __version__ = "2.4.7.2.6.0"
-__versionTime__ = "22 Dec 2026 10:02 UTC"
+__versionTime__ = "22 Dec 2026 10:15 UTC"
 _FILE_NAME = "cPyparsing.pyx"
 _WRAP_CALL_LINE_NUM = 1850
 
@@ -8224,6 +8224,12 @@ cdef inline Py_ssize_t _get_fail_loc(_ParseState st) except? -1:
         return int(st.fail_exc.loc)
     return st.fail_loc
 
+cdef inline bint _failed_further(_ParseState st, Py_ssize_t max_loc) except -1:
+    """Whether the latest parse failed after max_loc, if it failed with a ParseException."""
+    if st.fail_loc == _NO_LOC:
+        return st.fail_exc.loc > max_loc
+    return st.fail_loc > max_loc
+
 cdef inline bint _failed_nonfatally(_ParseState st):
     """Whether except (ParseException, IndexError) would catch how the latest parse failed."""
     return st.fail_kind <= _FAILED_INDEX_ERROR
@@ -8919,7 +8925,7 @@ cdef object _parse_match_first(_ParseState st, _ParserElementBase el, Py_ssize_t
         if toks is not None:
             return toks
         if st.fail_kind <= _FAILED_PARSE_EXCEPTION:
-            if _get_fail_loc(st) > max_loc:
+            if _failed_further(st, max_loc):
                 max_loc = _get_fail_loc(st)
                 max_exc = st.fail_exc
                 max_elem = st.fail_elem
@@ -8996,7 +9002,7 @@ cdef object _parse_adaptive_match_first(_ParseState st, _ParserElementBase el, P
                         _swap_with_next(expr_order, i - 2)
                 return toks
             if st.fail_kind <= _FAILED_PARSE_EXCEPTION:
-                if _get_fail_loc(st) > max_loc:
+                if _failed_further(st, max_loc):
                     max_loc = _get_fail_loc(st)
                     max_exc = st.fail_exc
                     max_elem = st.fail_elem
@@ -9595,7 +9601,10 @@ cdef object _parse_packrat(_ParseState st, _ParserElementBase el, Py_ssize_t loc
         if type(value) is tuple:
             toks = (<tuple>value)[1]
             if type(toks) is str:
-                return _fail(st, (<tuple>value)[0], toks, None)
+                fail_loc = (<tuple>value)[0]
+                if type(fail_loc) is int:
+                    return _fail(st, fail_loc, toks, None)
+                return _fail_with(st, _new_ParseException(st.instring, fail_loc, toks, None))
             st.loc = (<tuple>value)[0]
             st.toks_state = _TOKS_CACHED
             return toks

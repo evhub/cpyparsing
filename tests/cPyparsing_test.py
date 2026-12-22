@@ -2428,7 +2428,8 @@ class VariableParseActionArgsTest(ParseTestCase):
                          "using class constructors as parse actions")
 
 class EnablePackratParsing(ParseTestCase):
-    def runTest(self):
+    # [CPYPARSING] (not runTest, since what that enables gets disabled again before the tests that this is for)
+    def _runTest(self):
         from pyparsing import ParserElement
         ParserElement.enablePackrat()
 
@@ -5002,8 +5003,17 @@ class PackratCachedFailureTest(ParseTestCase):
 
         num = Word(nums)
         pair = num + Literal(";")
-        # pair fails past where it starts (at the ';'), and num and Literal(";") fail where they start
-        for expr, instring, loc in [(pair, "12y", 0), (num, "x", 0), (pair, "12y", 2), (pair, "1;2", 1)]:
+        no_num = Word(nums).addCondition(lambda toks: False, message="no num")
+        for expr, instring, loc, is_cached in [
+            # pair fails past where it starts (at the ';'), and no_num fails where it starts
+            (pair, "12y", 0, True),
+            (no_num, "12", 0, True),
+            (no_num + ";", "12;", 1, True),
+            # these fail without being cached, since the first token that they start with doesn't match
+            (num, "x", 0, False),
+            (pair, "12y", 2, False),
+            (pair, "1;2", 1, False),
+        ]:
             ParserElement.resetCache()
             failures = []
             for i in range(2):  # (the second time, packrat parsing gets the failure from the cache)
@@ -5015,7 +5025,7 @@ class PackratCachedFailureTest(ParseTestCase):
                 else:
                     self.fail("%r parsed %r at %d" % (expr, instring, loc))
             if ParserElement._packratEnabled:
-                self.assertEqual(ParserElement.packrat_cache_stats[:2], [hits + 1, misses], "failure not cached")
+                self.assertEqual(ParserElement.packrat_cache_stats[:2], [hits + is_cached, misses], (expr, instring, loc))
             print_(failures[0])
             self.assertEqual(failures[0], failures[1], "cached failure raised differently")
 
@@ -5949,9 +5959,10 @@ class CustomElementsTest(ParseTestCase):
         failing = Literal("a").setParseAction(fail)
         self.assertEqual(get_result(Optional(failing) + "a", "a"), ["a"])
         self.assertEqual(get_result(ZeroOrMore(failing) + "a", "a"), ["a"])
+        self.assertEqual(get_result(Optional(failing + "b") + Optional(failing + "c") + "a", "a"), ["a"])
         self.assertEqual(get_result(failing, "a"), (ParseException, None))
-        if PY_3:
-            self.assertEqual(get_result(failing | "a", "a"), TypeError)
+        # (Python 2 can compare None with an int)
+        self.assertEqual(get_result(failing | "a", "a"), TypeError if PY_3 else ["a"])
 
         # attributes that don't exist
         for name in ("expr", "exprs", "other"):
@@ -6129,8 +6140,12 @@ class CopySubclassTest(ParseTestCase):
             # (what pickling does, but for classes that can't be imported)
             lambda elem: copy.copy(copy.deepcopy(elem)),
         ]
+        # (Python 2 can't deepcopy compiled regexes)
+        regex_copy_funcs = copy_funcs if PY_3 else copy_funcs[:3]
         for copy_elem in copy_funcs:
             for elem in [SlotsRegex("a"), SlotsAnd([Literal("a"), Literal("b")]), SubSlotsAnd([Literal("a"), Literal("b")])]:
+                if isinstance(elem, Regex) and copy_elem not in regex_copy_funcs:
+                    continue
                 elem.leaveWhitespace()
                 elem.extra = "extra"
                 elem.sub_extra = "sub_extra"
@@ -6141,6 +6156,7 @@ class CopySubclassTest(ParseTestCase):
                 self.assertFalse(hasattr(copied, "unset"))
                 self.assertFalse(copied.skipWhitespace)
                 self.assertEqual(copied.parseString("ab").asList(), elem.parseString("ab").asList())
+        for copy_elem in regex_copy_funcs:
             for cls, attr in [(GetStateRegex, "from_getstate"), (SetStateRegex, "from_setstate"), (ReduceRegex, "from_reduce")]:
                 elem = cls("a+")
                 if cls is not ReduceRegex:
@@ -6243,7 +6259,7 @@ class DeepNestingTest(ParseTestCase):
         if not cPyparsing._can_check_stack():
             # (Python knows how deep the stack can get, but we don't)
             import platform
-            self.assertFalse(platform.libc_ver()[0] == "glibc", sys.platform)
+            self.assertFalse(sys.platform.startswith("linux") and platform.libc_ver()[0] == "glibc")
             return
         nested = Forward()
         nested <<= Group(Suppress("(") + nested + Suppress(")")) | Literal("x")
