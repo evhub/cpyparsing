@@ -39,7 +39,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 # [CPYPARSING] automatically updated by constants.py prior to compilation
 __version__ = "2.4.7.2.6.0"
-__versionTime__ = "22 Dec 2026 11:24 UTC"
+__versionTime__ = "22 Dec 2026 12:46 UTC"
 _FILE_NAME = "cPyparsing.pyx"
 _WRAP_CALL_LINE_NUM = 1850
 
@@ -2552,6 +2552,7 @@ cdef frozenset _ready_attrs = frozenset((
     "re",
     "re_match",
     "reString",
+    "resultsName",
     "tryParse",
 ))
 
@@ -7978,7 +7979,7 @@ cdef enum:
     # who else might have the tokens that a parse returned
     _TOKS_OWNED = 0  # nothing, so they can be cached and then used as _TOKS_CACHED, or changed
     _TOKS_CACHED = 1  # the cache, so they have to be copied before they're changed or given to anything else
-    _TOKS_FOREIGN = 2  # whatever made them, so they have to be copied before they're cached
+    _TOKS_FOREIGN = 2  # whatever made them (or they contain themselves), so they have to be copied before they're cached
 
 @cython.final
 @cython.freelist(16)
@@ -8691,6 +8692,10 @@ cdef object _make_results(_ParseState st, _ParserElementBase el, toks):
         if st.toks_state == _TOKS_CACHED:
             toks = _copy_ParseResults(toks)
             st.toks_state = _TOKS_OWNED
+        # (if they're empty, the name can be given to the ParseResults themselves, and then what's added to them later
+        #  shows up in what has the name too)
+        if not (<_ParseResultsBase>toks)._ParseResults__toklist:
+            st.toks_state = _TOKS_FOREIGN
     else:
         st.toks_state = _TOKS_OWNED
     return _ParseResults_cls(toks, name, asList=el.saveAsList, modal=el.modalResults)
@@ -9374,6 +9379,11 @@ cdef bint _is_pure(_ParserElementBase el) except -1:
     actions = tuple(el.c_parseAction)
     return len(actions) == len(pure_actions) and all(fn is pure_fn for fn, pure_fn in zip(actions, pure_actions))
 
+cdef inline bint _is_pure_without_name(_ParserElementBase el) except -1:
+    """Whether _is_pure(el) and what el matches can't be put in itself (see _make_results), since if it is, it makes a
+    difference with packrat parsing whether el was parsed before."""
+    return el.c_resultsName is None and _is_pure(el)
+
 cdef struct _FirstChars:
     # what _load_first_chars has found so far for an element
     int state
@@ -9506,7 +9516,7 @@ cdef object _find_first_chars(_ParserElementBase el, _FirstChars* first):
         if impl != _IMPL_AND and not matches_empty:
             if exprs:
                 first.state = _FIRST_FAILS
-        elif exprs and impl != _IMPL_ADAPTIVE_MATCH_FIRST and _is_pure(el):
+        elif exprs and impl != _IMPL_ADAPTIVE_MATCH_FIRST and _is_pure_without_name(el):
             first.state = _FIRST_EMPTY
     elif impl != _IMPL_NO_CACHE_IN_PYTHON and (
         impl != _IMPL_PYTHON or (<object>el).failsLikeExpr
@@ -9531,7 +9541,7 @@ cdef object _find_first_chars(_ParserElementBase el, _FirstChars* first):
             first.state = _FIRST_FAILS
             return _get_first_elem(<_ParserElementBase>elem)
         elif state == _FIRST_EMPTY:
-            if (impl == _IMPL_ENHANCE or impl == _IMPL_FOLLOWED_BY or impl == _IMPL_OPTIONAL) and _is_pure(el):
+            if (impl == _IMPL_ENHANCE or impl == _IMPL_FOLLOWED_BY or impl == _IMPL_OPTIONAL) and _is_pure_without_name(el):
                 first.state = _FIRST_EMPTY
     return None
 
@@ -9615,8 +9625,8 @@ cdef object _parse_in_mode(_ParseState st, _ParserElementBase el, Py_ssize_t loc
             if el.impl <= _IMPL_AND and _fails_quickly(st, el, loc, call_pre_parse):
                 return None
             # (what does little more than parse the one element in it, which gets cached itself, takes less time to do again
-            #  than to cache, and is hardly ever done again)
-            if mode == _MODE_PACKRAT and el.impl <= _IMPL_NOT_ANY and el.impl != _IMPL_AND and el.post_impl != _POST_PYTHON and _is_simple(el):
+            #  than to cache, and is hardly ever done again; but see _is_pure_without_name)
+            if mode == _MODE_PACKRAT and el.impl <= _IMPL_NOT_ANY and el.impl != _IMPL_AND and el.post_impl != _POST_PYTHON and el.c_resultsName is None and _is_simple(el):
                 toks = _parse_no_cache(st, el, loc, do_actions, call_pre_parse)
                 _parsed_without_caching(st, el, loc, toks is None)
                 return toks

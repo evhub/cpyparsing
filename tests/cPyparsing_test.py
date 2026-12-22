@@ -4996,6 +4996,45 @@ class MiscellaneousParserTests(ParseTestCase):
             self.assertEqual(len((stmt*(1,))('tests').parseString('test test').tests), 2, "multipled(3) failure with setResultsName")
             self.assertEqual(len((stmt*(2,))('tests').parseString('test test').tests), 2, "multipled(3) failure with setResultsName")
 
+# [CPYPARSING] test empty results that are put in themselves when they're given a name, so that what's added to them later
+#  shows up there too
+class ResultsInThemselvesTest(ParseTestCase):
+    def runTest(self):
+        from pyparsing import Literal, Empty, Optional, Forward, MatchFirst, FollowedBy, Regex, ParserElement
+
+        a, b, c = Literal("a"), Literal("b"), Literal("c")
+        optional_a = Forward()
+        optional_a <<= Optional(a)
+        # with packrat parsing, an element that's parsed again at the same place gets a copy, which has the results in it
+        #  that the first parse got, so what the first parse was in added to them is there, but not what's added to the copy
+        packrat = ParserElement._packratEnabled
+        for make in (
+            lambda: MatchFirst([c, Empty()]),
+            lambda: MatchFirst([Optional(c), a]),
+            lambda: optional_a,
+            lambda: FollowedBy(b),
+        ):
+            for grammar, instring, expected in (
+                (lambda elem: elem + b, "b", ["b"]),
+                (lambda elem: Optional(a) + elem + b, "b", []),
+                (lambda elem: (elem + a) | (elem + b), "b", [] if packrat else ["b"]),
+                (lambda elem: (elem + b + a) | (elem + Regex("bb?")), "bb", ["b"] if packrat else ["bb"]),
+            ):
+                res = grammar(make()("m")).parseString(instring)
+                self.assertEqual(res.asList(), [instring])
+                self.assertEqual(res.m.asList(), expected)
+                res = grammar(make()("m*")).parseString(instring)
+                self.assertEqual(res.asList(), [instring])
+                self.assertEqual([toks.asList() for toks in res.m], [expected])
+
+            # changing the name afterwards works too
+            elem = make()
+            grammar = (elem + a) | (elem + b)
+            self.assertFalse("m" in grammar.parseString("b"))
+            for alternative in grammar.exprs:
+                alternative.exprs[0].resultsName = "m"
+            self.assertEqual(grammar.parseString("b").m.asList(), [] if packrat else ["b"])
+
 # [CPYPARSING] test that failures cached by packrat parsing are raised again the same way
 class PackratCachedFailureTest(ParseTestCase):
     def runTest(self):
@@ -5683,7 +5722,7 @@ class ParserEquivalenceTest(ParseTestCase):
         from pyparsing import (
             Literal, CaselessLiteral, Keyword, Word, Regex, Empty, StringEnd, CharsNotIn, And, MatchFirst, Or, Forward,
             Group, Suppress, Combine, Optional, ZeroOrMore, OneOrMore, FollowedBy, originalTextFor,
-            ParseException, ParseFatalException, ParseBaseException, ParserElement,
+            ParseException, ParseFatalException, ParseBaseException, ParserElement, ParseResults,
         )
 
         log = []
@@ -5757,6 +5796,15 @@ class ParserEquivalenceTest(ParseTestCase):
             """Get the highest location that's in the packrat cache, which is how Coconut finds out how far parsing got."""
             return max([-1] + [lookup[2] for lookup in ParserElement.packrat_cache.cache])
 
+        def show(toks, depth=5):
+            """Get what's in toks, up to the given depth, since giving empty results a name can put them in themselves."""
+            if not isinstance(toks, ParseResults):
+                return repr(toks)
+            elif not depth:
+                return "..."
+            else:
+                return [show(tok, depth - 1) for tok in toks], [(name, show(toks[name], depth - 1)) for name in sorted(toks.keys())]
+
         def do_parse(elem, instring, packrat):
             """Get what happens when parsing instring."""
             del log[:]
@@ -5774,9 +5822,7 @@ class ParserEquivalenceTest(ParseTestCase):
                     #  which adding an action with callDuringTry to it does)
                     results.append((type(err), str(err)))
                 else:
-                    # (giving empty results a name puts them in themselves, and how many copies of them that goes
-                    #  through depends on when they were cached)
-                    results.append(("in itself" if "..." in repr(toks) else repr(toks), ))
+                    results.append((show(toks), ))
                 if packrat:
                     results.append(get_highest_loc())
             results.append(log[:])
